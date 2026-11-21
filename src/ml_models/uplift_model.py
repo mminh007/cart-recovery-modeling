@@ -1,0 +1,137 @@
+"""CausalML X-Learner based Uplift Model for treatment effect estimation."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from src.ml_models.base import BaseTabularTrainer
+
+
+class UpliftModelTrainer(BaseTabularTrainer):
+    """X-Learner uplift model estimating incremental conversion lift from email treatment."""
+
+    def __init__(self, schema_path: str | Path = "configs/feature_schema.yaml") -> None:
+        super().__init__("uplift_model", schema_path)
+        self.model = None
+        self.feature_cols = [f["name"] for f in self.spec.features]
+        self.target_col = self.spec.target["name"]
+        self.treatment_col = "treatment"
+
+    def fit(
+        self,
+        train_records: list[dict[str, Any]],
+        eval_records: list[dict[str, Any]],
+        params_override: dict[str, Any] | None = None,
+    ) -> dict[str, float]:
+        import numpy as np
+
+        self.validate_training_data(train_records)
+
+        train_X = np.array([[r[c] for c in self.feature_cols] for r in train_records], dtype=np.float64)
+        train_y = np.array([r[self.target_col] for r in train_records])
+        train_t = np.array([r[self.treatment_col] for r in train_records])
+
+        eval_X = np.array([[r[c] for c in self.feature_cols] for r in eval_records], dtype=np.float64)
+        eval_y = np.array([r[self.target_col] for r in eval_records])
+        eval_t = np.array([r[self.treatment_col] for r in eval_records])
+
+        try:
+            from causalml.inference.meta import BaseXClassifier
+            from sklearn.ensemble import GradientBoostingClassifier
+
+            learner = GradientBoostingClassifier(
+                n_estimators=200, max_depth=4, learning_rate=0.05,
+                **(params_override or {})
+            )
+            self.model = BaseXClassifier(learner=learner)
+            self.model.fit(X=train_X, treatment=train_t, y=train_y)
+
+            tau_eval = self.model.predict(X=eval_X).flatten()
+        except ImportError:
+            # Fallback: simple difference-in-means per decile
+            from sklearn.ensemble import GradientBoostingClassifier
+
+            model_t = GradientBoostingClassifier(n_estimators=100, max_depth=4)
+            model_c = GradientBoostingClassifier(n_estimators=100, max_depth=4)
+
+            mask_t = train_t == 1
+            mask_c = train_t == 0
+            model_t.fit(train_X[mask_t], train_y[mask_t])
+            model_c.fit(train_X[mask_c], train_y[mask_c])
+
+            self.model = {"treatment": model_t, "control": model_c}
+
+            tau_eval = model_t.predict_proba(eval_X)[:, 1] - model_c.predict_proba(eval_X)[:, 1]
+
+        # AUUC: Area Under Uplift Curve
+        auuc = self._compute_auuc(tau_eval, eval_y, eval_t)
+        qini = self._compute_qini(tau_eval, eval_y, eval_t)
+
+        return {"auuc": round(auuc, 6), "qini_coefficient": round(qini, 6)}
+
+    @staticmethod
+    def _compute_auuc(tau: Any, y: Any, t: Any) -> float:
+        import numpy as np
+        sorted_idx = np.argsort(-tau)
+        y_sorted = y[sorted_idx]
+        t_sorted = t[sorted_idx]
+        n = len(y)
+        cum_uplift = 0.0
+        n_t = 0
+        n_c = 0
+        y_t = 0.0
+        y_c = 0.0
+        auuc_values = []
+        for i in range(n):
+            if t_sorted[i] == 1:
+                n_t += 1
+                y_t += y_sorted[i]
+            else:
+                n_c += 1
+                y_c += y_sorted[i]
+            lift = (y_t / max(n_t, 1)) - (y_c / max(n_c, 1))
+            auuc_values.append(lift)
+        return float(np.mean(auuc_values)) if auuc_values else 0.0
+
+    @staticmethod
+    def _compute_qini(tau: Any, y: Any, t: Any) -> float:
+        import numpy as np
+        sorted_idx = np.argsort(-tau)
+        y_sorted = y[sorted_idx]
+        t_sorted = t[sorted_idx]
+        n = len(y)
+        n_t_total = int(t.sum())
+        n_c_total = n - n_t_total
+        cum_y_t = 0.0
+        cum_y_c = 0.0
+        cum_n_t = 0
+        cum_n_c = 0
+        qini_curve = [0.0]
+        for i in range(n):
+            if t_sorted[i] == 1:
+                cum_n_t += 1
+                cum_y_t += y_sorted[i]
+            else:
+                cum_n_c += 1
+                cum_y_c += y_sorted[i]
+            q = cum_y_t - cum_y_c * (cum_n_t / max(cum_n_c, 1))
+            qini_curve.append(q)
+        return float(np.trapz(qini_curve) / max(n, 1))
+
+    def save_artifact(self, output_dir: str | Path) -> Path:
+        import pickle
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        model_path = out / "uplift_model.pkl"
+        with open(model_path, "wb") as f:
+            pickle.dump(self.model, f)
+        meta_path = out / "uplift_model_meta.json"
+        meta_path.write_text(json.dumps({
+            "model_name": self.model_name,
+            "feature_cols": self.feature_cols,
+            "target_col": self.target_col,
+            "treatment_col": self.treatment_col,
+        }, indent=2), encoding="utf-8")
+        return model_path

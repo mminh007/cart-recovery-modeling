@@ -295,6 +295,46 @@ def generate_synthetic_demo_data(raw_root: Path, seed: int = 42, n_users: int = 
     return outputs
 
 
+def download_from_kagglehub(dataset: str, output_dir: Path) -> Path:
+    """Download a Kaggle dataset using kagglehub.
+
+    Requires KAGGLE_USERNAME and KAGGLE_KEY environment variables,
+    or ~/.kaggle/kaggle.json credentials file.
+    """
+    try:
+        import kagglehub
+    except ImportError:
+        print("Installing kagglehub...")
+        subprocess.check_call(["pip", "install", "-q", "kagglehub"])
+        import kagglehub
+
+    KAGGLEHUB_DATASETS = {
+        "rees46": "mkechinov/ecommerce-behavior-data-from-multi-category-store",
+        "hillstrom": "mikekinnett/hillstrom",
+    }
+
+    if dataset not in KAGGLEHUB_DATASETS:
+        raise ValueError(f"Unknown dataset: {dataset}. Available: {list(KAGGLEHUB_DATASETS.keys())}")
+
+    slug = KAGGLEHUB_DATASETS[dataset]
+    print(f"[Kaggle] Downloading {slug}...")
+    download_path = kagglehub.dataset_download(slug)
+
+    # Copy/link to expected output directory
+    target = output_dir / dataset
+    target.mkdir(parents=True, exist_ok=True)
+
+    src_path = Path(download_path)
+    for f in src_path.rglob("*.csv"):
+        dest = target / f.name
+        if not dest.exists():
+            shutil.copy2(f, dest)
+            print(f"  Copied {f.name} -> {dest}")
+
+    print(f"[Kaggle] {dataset} ready at: {target}")
+    return target
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Ingest raw datasets for Cart Abandonment AI")
     parser.add_argument(
@@ -314,6 +354,17 @@ def main() -> None:
         action="store_true",
         help="Generate schema-accurate synthetic sample CSVs instead of calling Kaggle API",
     )
+    parser.add_argument(
+        "--kaggle",
+        action="store_true",
+        help="Download from Kaggle using kagglehub (requires credentials)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Output directory for kagglehub downloads (default: same as --raw-dir)",
+    )
     args = parser.parse_args()
 
     if args.synthetic_demo:
@@ -321,6 +372,10 @@ def main() -> None:
         print("Generated synthetic demo datasets:")
         for key, file_path in generated.items():
             print(f"  - {key}: {file_path}")
+        return
+
+    if args.kaggle and args.dataset:
+        download_from_kagglehub(args.dataset, Path(args.output_dir or args.raw_dir))
         return
 
     targets = list(KAGGLE_DATASETS.keys()) if args.dataset == "all" else [args.dataset]
