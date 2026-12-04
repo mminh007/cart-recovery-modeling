@@ -78,3 +78,11 @@ kaggle.json
 .idea/
 .DS_Store
 Thumbs.db
+
+# Development workflow, sprint plans, bugs, internal guides & tech notes (NEVER push to GitHub)
+.dev/
+
+# Local AI agent instructions & skill bundles (NEVER push to GitHub)
+AGENTS.md
+.agents/
+.gitmodules
