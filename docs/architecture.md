@@ -1,0 +1,151 @@
+# Architecture — Cart Abandonment Modeling & Fine-Tuning (`fine-tuning`)
+
+> **Living Architecture Document** for Repository 1 of 3 in the **Cart Abandonment Recovery AI System**.  
+> Owns the end-to-end **Training & Artifact Generation** boundary (`Training ↔ Serving`), delivering versioned Tabular ML models, a shared Pydantic feature contract, and fine-tuned Vietnamese LLM adapters/weights to downstream repositories (`graph` and `deployment`).
+
+---
+
+## 1. System Context & Cross-Repo Boundaries
+
+```mermaid
+flowchart LR
+    R1["Repo 1: fine-tuning\nData Prep · Tabular ML · LLM Fine-tune"]
+    R2["Repo 2: graph\nMulti-Agent Inference & Orchestration"]
+    R3["Repo 3: deployment\nServing Infra · vLLM · Monitoring"]
+
+    R1 -->|"ML artifacts (MLflow / ONNX)\n+ configs/feature_schema.yaml"| R2
+    R1 -->|"LLM weights (HuggingFace Hub)\n+ docker/Dockerfile.serve"| R3
+    R2 -->|"Conversion outcomes\n(DPO preference & retrain data)"| R1
+    R3 -->|"Drift alerts (Evidently)\nretrain triggers"| R1
+```
+
+| Contract | Producer → Consumer | Artifact / Interface |
+|---|---|---|
+| Feature Contract | Repo 1 → Repo 2 | `configs/feature_schema.yaml` + `src/utils/feature_schema.py` |
+| Tabular ML Models | Repo 1 → Repo 2 | 5 trained models registered via MLflow / exported artifacts |
+| Fine-tuned LLM | Repo 1 → Repo 3 | Merged QLoRA SFT/DPO weights + `configs/llm/vllm_serving.yaml` |
+| Retrain Feedback | Repo 2 & 3 → Repo 1 | Real conversion outcomes & drift metrics |
+
+---
+
+## 2. End-to-End Pipeline Architecture
+
+```mermaid
+flowchart TD
+    subgraph DATA["1. Raw & Synthetic Sources (DVC-tracked)"]
+        D1["REES46 Clickstream\n~109M events"]
+        D2["Hillstrom / Criteo\nUplift RCT Data"]
+        D3["Tiki/Shopee Catalog\n+ Synthetic SFT/DPO"]
+    end
+
+    subgraph PREP["2. Data Preparation (src/data_prep)"]
+        P1["quality_filter.py\nSchema & domain checks"]
+        P2["chunked_io.py + rees46_processor.py\nChunked & partitioned processing"]
+        P3["hillstrom_processor.py +\ncatalog_loader.py"]
+        P4["feature_engineering.py\nLeakage-free Parquet + Schema Gate"]
+    end
+
+    subgraph TRAIN["3. Training & Orchestration (src/ml_models, src/training, src/llm_finetune)"]
+        M1["IntentClassifierTrainer (LightGBM)"]
+        M2["ChurnPredictorTrainer (XGBoost)"]
+        M3["UpliftModelTrainer (CausalML)"]
+        M4["TimingOptimizerTrainer (Survival)"]
+        M5["ChannelSelectorTrainer (Multiclass)"]
+        ORCH["pipeline_runner.py +\ncheckpoint_manager.py"]
+        LLM["LLM Fine-tuning\nQLoRA SFT → DPO Alignment"]
+    end
+
+    subgraph EVAL["4. Evaluation & Registry (src/evaluation, src/utils)"]
+        G1["ml_metrics.py\nBlocking Quality Gates"]
+        REG["mlflow_config.py / HF Hub\nVersioned Model Artifacts"]
+    end
+
+    D1 & D2 & D3 --> P1 --> P2 & P3 --> P4
+    P4 --> ORCH --> M1 & M2 & M3 & M4 & M5
+    D3 --> LLM
+    M1 & M2 & M3 & M4 & M5 & LLM --> G1 --> REG
+```
+
+---
+
+## 3. Codebase Module Map
+
+```text
+fine-tuning/
+├── configs/
+│   ├── feature_schema.yaml          # Shared cross-repo feature schema contract (all 5 ML models)
+│   ├── ml/                          # Hyperparameters & targets: intent, churn, uplift, timing, channel
+│   └── llm/                         # SFT (Qwen2.5-7B / Vistral-7B), DPO, and vLLM serving configs
+├── src/
+│   ├── data_prep/
+│   │   ├── chunked_io.py            # ChunkedCSVReader, PartitionWriter, PipelineStatus & checkpoints
+│   │   ├── quality_filter.py        # Raw dataset schema, null-rate, and domain range validation
+│   │   ├── rees46_processor.py      # Leakage-free session/cart labeling & chunked processing
+│   │   ├── hillstrom_processor.py   # Treatment/control formatting for uplift & channel selection
+│   │   ├── catalog_loader.py        # Vietnamese product catalog grounding loader
+│   │   └── feature_engineering.py   # End-to-end feature generation & schema contract validation
+│   ├── ml_models/
+│   │   ├── base.py                  # BaseTabularTrainer abstract interface
+│   │   ├── intent_classifier.py     # IntentClassifierTrainer (LightGBM)
+│   │   ├── churn_predictor.py       # ChurnPredictorTrainer (XGBoost)
+│   │   ├── uplift_model.py          # UpliftModelTrainer (CausalML X-Learner)
+│   │   ├── timing_optimizer.py      # TimingOptimizerTrainer (Survival / CoxPH)
+│   │   └── channel_selector.py      # ChannelSelectorTrainer (Multiclass LightGBM)
+│   ├── training/
+│   │   ├── pipeline_runner.py       # Multi-model orchestrator with checkpoint/resume & gate check
+│   │   └── checkpoint_manager.py    # Checkpoint persistence utilities (local / Google Drive)
+│   ├── evaluation/
+│   │   └── ml_metrics.py            # ROC-AUC and blocking/recommended Quality Gates
+│   ├── llm_finetune/                # QLoRA SFT & DPO fine-tuning modules (planned Sprint 3–4)
+│   ├── serving/                     # vLLM serving wrapper (planned Sprint 5)
+│   └── utils/
+│       ├── config_loader.py         # YAML config loader
+│       ├── feature_schema.py        # Pydantic schema contract validator
+│       ├── mlflow_config.py         # Unified MLflow experiment & stage configuration
+│       ├── prompt_templates.py      # Strategy-specific Vietnamese prompt templates
+│       └── storage.py               # Storage abstraction (local / S3 / GCS / Drive)
+├── dags/
+│   ├── cart_abandonment_data_dag.py      # Airflow ingestion, validation & feature engineering DAG
+│   └── cart_abandonment_training_dag.py  # Airflow training & MLflow quality gate verification DAG
+├── scripts/
+│   ├── download_datasets.py         # Kaggle & synthetic demo dataset ingestion CLI
+│   ├── preprocess_rees46.py         # Chunked REES46 preprocessing CLI
+│   ├── train_tabular.py             # Single tabular model training CLI
+│   ├── train_all.py                 # All-model training orchestrator CLI
+│   └── vast_entrypoint.sh           # GPU rental container startup entrypoint
+├── docker/
+│   ├── Dockerfile.airflow           # Local Airflow orchestration image
+│   ├── Dockerfile.train             # ML & LLM training container
+│   └── Dockerfile.serve             # vLLM inference container
+├── notebooks/                       # EDA & Colab-ready training notebooks
+└── tests/                           # Automated unit & contract test suite (pytest)
+```
+
+---
+
+## 4. Quality Gates & Validation Contracts
+
+Defined in `src/evaluation/ml_metrics.py` (`QUALITY_GATES`) and enforced before registering or promoting models:
+
+| Model | Primary Metric | Minimum Threshold | Gate Level |
+|---|---|---|---|
+| `intent_classifier` | `auc_roc` | `>= 0.80` | **Blocking** |
+| `churn_predictor` | `auc_roc` | `>= 0.75` | **Blocking** |
+| `uplift_model` | `auuc` | `>= 0.03` | **Blocking** |
+| `timing_optimizer` | `c_index` | `>= 0.65` | Recommended |
+| `channel_selector` | `accuracy` | `>= 0.70` | Recommended |
+
+Planned LLM Fine-tuning Gates (Sprints 3–5):
+- **BERTScore:** `>= 0.85` (Blocking)
+- **Product / Price Hallucination Rate:** `0%` (Blocking)
+- **Tone Compliance:** `>= 95%`
+- **vLLM p95 Latency:** `<= 500ms` at `>= 50 req/s`
+
+---
+
+## 5. Compute & Storage Topology
+
+- **Local Development:** Docker Compose stack (`docker-compose.yml`) providing Postgres, MLflow Tracking/Registry (`:5000`), Airflow (`:8080`), and Jupyter Lab (`:8888`), with DVC (`dvc.yaml`) tracking immutable raw and processed datasets.
+- **Tabular ML Training:** Colab-first notebook & CLI pipeline with chunked REES46 partitioning and checkpoint/resume (`src/training/pipeline_runner.py`).
+- **LLM Fine-tuning & Serving:** GPU rental instances (vast.ai) via `scripts/vast_entrypoint.sh`, `docker/Dockerfile.train`, and `docker/Dockerfile.serve`.
+- **Cloud Scale-Up Path:** Storage layer (`src/utils/storage.py`) and MLflow tracking URI abstract local paths vs `s3://` / `gs://` buckets for zero-code-change migration to Cloud Composer / Managed MLflow / Vertex AI or SageMaker.

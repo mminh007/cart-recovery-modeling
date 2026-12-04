@@ -16,15 +16,9 @@ fine-tuning/
 ├── dvc.yaml                              # Reproducible DVC data pipeline stages
 ├── .env.example                          # Environment variables template (Local & Cloud S3/GCS)
 │
-├── docs/                                 # 📚 Technical documentation & infrastructure guides
+├── docs/                                 # 📚 Public repository documentation
 │   ├── README.md                         # Documentation index
-│   ├── data-storage-and-pipeline.md      # Data lake architecture, leakage prevention & cloud scale-up
-│   ├── colab-ml-guide.md                 # Guide for training Tabular ML models on Google Colab
-│   └── vast-ai-gpu-guide.md              # GPU sizing, pricing & runbook on vast.ai for LLM/vLLM
-│
-├── bugs/                                 # 🐞 Bug reports & post-mortem Root Cause Analysis
-│   ├── README.md                         # Bug index & resolution workflow
-│   └── BUG_TEMPLATE.md                   # Standardized Root Cause Analysis template
+│   └── architecture.md                   # Living system architecture, module map & quality gates
 │
 ├── configs/                              # ⚙️ Model hyperparameters & shared feature contract
 │   ├── feature_schema.yaml               # Shared feature schema contract between Repo 1 & Repo 2
@@ -40,29 +34,30 @@ fine-tuning/
 │   ├── processed/                        # Validated datasets (.parquet for ML, .jsonl for LLM)
 │   └── synthetic/                        # Synthetic SFT/DPO data generation scripts & outputs
 │
-├── notebooks/                            # 📓 Exploratory Data Analysis (EDA) & Colab templates
-│   ├── 01_rees46_eda.ipynb               # Deep-dive EDA on 109.9M REES46 clickstream events
+├── notebooks/                            # 📓 Exploratory Data Analysis (EDA) & Colab training notebooks
+│   ├── 01_rees46_eda.ipynb               # Deep-dive EDA on REES46 clickstream events
 │   ├── 02_hillstrom_criteo_eda.ipynb     # Uplift RCT analysis (Hillstrom/Criteo) & Tiki catalog EDA
-│   └── colab_ml_training_template.ipynb  # Standardized Google Colab training notebook template
+│   └── 03_colab_training_pipeline.ipynb  # Colab training pipeline with checkpoint/resume
 │
 ├── src/                                  # 🧩 Core Python package
-│   ├── data_prep/                        # Data validators & leakage-free feature processors
-│   ├── ml_models/                        # Base trainer contract & Tabular ML modules
+│   ├── data_prep/                        # Chunked I/O, validators & leakage-free feature processors
+│   ├── ml_models/                        # Base trainer contract & 5 concrete Tabular ML trainers
+│   ├── training/                         # Checkpoint-aware multi-model training orchestrator
 │   ├── llm_finetune/                     # QLoRA SFT & DPO alignment modules
 │   ├── evaluation/                       # Metrics & blocking Quality Gate evaluators
 │   ├── serving/                          # vLLM inference wrappers
-│   └── utils/                            # Cloud-ready storage abstraction, schema validator & MLflow
+│   └── utils/                            # Storage abstraction, Pydantic schema validator & MLflow
 │
-├── scripts/                              # 🚀 CLI helper scripts (Kaggle / synthetic ingestion)
+├── scripts/                              # 🚀 CLI scripts (dataset download, preprocess, train, vast.ai)
 ├── docker/                               # 🐳 Dockerfiles for Airflow, Training & vLLM Serving
 └── tests/                                # ✅ Automated unit & integration test suite
 ```
 
 ---
 
-## ⚡ Quickstart (Sprint 1)
+## ⚡ Quickstart
 
-All commands below should be executed from the `fine-tuning/` directory (`D:\Card-abadon-analysis\fine-tuning`):
+All commands below should be executed from the `fine-tuning/` directory:
 
 ### 1. Run End-to-End Smoke Pipeline with Synthetic Demo Data (No 14GB Download Required)
 
@@ -100,9 +95,7 @@ docker compose up -d --build
 
 ---
 
-## 📚 Documentation & Guides
+## 📚 Documentation
 
-- [Data Storage Architecture & Cloud Scale-Up](./docs/data-storage-and-pipeline.md)
-- [Google Colab Tabular ML Training Guide](./docs/colab-ml-guide.md)
-- [vast.ai GPU Rental & Sizing Guide for LLM / vLLM](./docs/vast-ai-gpu-guide.md)
-- [Bug Reports & Root Cause Analysis](./bugs/README.md)
+- [System Architecture & Module Map](./docs/architecture.md)
+- [Documentation Index](./docs/README.md)
