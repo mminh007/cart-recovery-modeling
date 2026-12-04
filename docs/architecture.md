@@ -78,14 +78,14 @@ fine-tuning/
 │   └── llm/                         # SFT (Qwen2.5-7B / Vistral-7B), DPO, and vLLM serving configs
 ├── src/
 │   ├── data_prep/
-│   │   ├── chunked_io.py            # ChunkedCSVReader, PartitionWriter, PipelineStatus & checkpoints
+│   │   ├── chunked_io.py            # ChunkedCSVReader, PartitionWriter, CheckpointManager & PipelineStatus
 │   │   ├── quality_filter.py        # Raw dataset schema, null-rate, and domain range validation
-│   │   ├── rees46_processor.py      # Leakage-free session/cart labeling & chunked processing
+│   │   ├── rees46_processor.py      # Leakage-free session/cart labeling & single-pass spooled chunked processor
 │   │   ├── hillstrom_processor.py   # Treatment/control formatting for uplift & channel selection
 │   │   ├── catalog_loader.py        # Vietnamese product catalog grounding loader
-│   │   └── feature_engineering.py   # End-to-end feature generation & schema contract validation
+│   │   └── feature_engineering.py   # End-to-end feature generation (--chunked optional) & schema gate
 │   ├── ml_models/
-│   │   ├── base.py                  # BaseTabularTrainer abstract interface
+│   │   ├── base.py                  # BaseTabularTrainer contract + configs/ml/*.yaml hyperparameter loader
 │   │   ├── intent_classifier.py     # IntentClassifierTrainer (LightGBM)
 │   │   ├── churn_predictor.py       # ChurnPredictorTrainer (XGBoost)
 │   │   ├── uplift_model.py          # UpliftModelTrainer (CausalML X-Learner)
@@ -103,7 +103,7 @@ fine-tuning/
 │       ├── feature_schema.py        # Pydantic schema contract validator
 │       ├── mlflow_config.py         # Unified MLflow experiment & stage configuration
 │       ├── prompt_templates.py      # Strategy-specific Vietnamese prompt templates
-│       └── storage.py               # Storage abstraction (local / S3 / GCS / Drive)
+│       └── storage.py               # Storage abstraction (local / GDrive / S3 / GCS) & JSON checkpoints
 ├── dags/
 │   ├── cart_abandonment_data_dag.py      # Airflow ingestion, validation & feature engineering DAG
 │   └── cart_abandonment_training_dag.py  # Airflow training & MLflow quality gate verification DAG

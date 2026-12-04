@@ -108,6 +108,32 @@ class ModelFeatureSpec:
                     errors.extend(feat.validate_value(row[feat.name], row_idx=idx))
 
             if require_target:
+                if self.treatment_col:
+                    if self.treatment_col not in row:
+                        errors.append(f"Row {idx}: missing treatment column '{self.treatment_col}'")
+                    else:
+                        treat_val = row[self.treatment_col]
+                        if isinstance(treat_val, bool) or not isinstance(treat_val, int) or treat_val not in (0, 1):
+                            errors.append(
+                                f"Row {idx}: '{self.treatment_col}' expected binary int (0/1), got {treat_val!r}"
+                            )
+
+                if self.duration_col:
+                    if self.duration_col not in row:
+                        errors.append(f"Row {idx}: missing duration column '{self.duration_col}'")
+                    else:
+                        dur_val = row[self.duration_col]
+                        if (
+                            dur_val is None
+                            or isinstance(dur_val, bool)
+                            or not isinstance(dur_val, (int, float))
+                            or math.isnan(float(dur_val))
+                            or float(dur_val) < 0.0
+                        ):
+                            errors.append(
+                                f"Row {idx}: '{self.duration_col}' expected non-negative float, got {dur_val!r}"
+                            )
+
                 if self.target.name not in row:
                     errors.append(f"Row {idx}: missing target '{self.target.name}'")
                 else:

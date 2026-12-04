@@ -49,6 +49,12 @@ def main() -> None:
         emoji = "✅" if info.get("status") == "completed" else "❌"
         print(f"  {emoji} {model_name}: {info.get('status')} | {info.get('metrics', {})}")
 
+    any_failed = any(info.get("status") != "completed" for info in results["models"].values())
+    gate_info = results.get("quality_gates")
+    blocking_failed = bool(gate_info and not gate_info.get("all_blocking_passed", True))
+    if any_failed or blocking_failed:
+        sys.exit(1)
+
 
 if __name__ == "__main__":
     main()

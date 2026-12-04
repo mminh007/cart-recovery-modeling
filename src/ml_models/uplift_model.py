@@ -4,9 +4,23 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from src.ml_models.base import BaseTabularTrainer
+
+
+class _ConstantProbabilityModel:
+    """Picklable fallback predictor when a treatment/control arm has only a single target class."""
+
+    def __init__(self, positive_prob: float) -> None:
+        self.positive_prob = float(positive_prob)
+
+    def predict_proba(self, X: Any) -> Any:
+        import numpy as np
+
+        n = len(X)
+        p1 = np.full(n, self.positive_prob, dtype=np.float64)
+        return np.column_stack([1.0 - p1, p1])
 
 
 class UpliftModelTrainer(BaseTabularTrainer):
@@ -14,10 +28,11 @@ class UpliftModelTrainer(BaseTabularTrainer):
 
     def __init__(self, schema_path: str | Path = "configs/feature_schema.yaml") -> None:
         super().__init__("uplift_model", schema_path)
-        self.model = None
-        self.feature_cols = [f["name"] for f in self.spec.features]
-        self.target_col = self.spec.target["name"]
-        self.treatment_col = "treatment"
+        self.model: Any = None
+        self.model_variant: str = "unfitted"
+        self.feature_cols = list(self.spec.feature_names)
+        self.target_col = self.spec.target.name
+        self.treatment_col = self.spec.treatment_col or "treatment"
 
     def fit(
         self,
@@ -28,110 +43,161 @@ class UpliftModelTrainer(BaseTabularTrainer):
         import numpy as np
 
         self.validate_training_data(train_records)
+        self.validate_eval_data(eval_records)
 
-        train_X = np.array([[r[c] for c in self.feature_cols] for r in train_records], dtype=np.float64)
+        train_X = np.array(
+            [[r[c] for c in self.feature_cols] for r in train_records], dtype=np.float64
+        )
         train_y = np.array([r[self.target_col] for r in train_records])
         train_t = np.array([r[self.treatment_col] for r in train_records])
 
-        eval_X = np.array([[r[c] for c in self.feature_cols] for r in eval_records], dtype=np.float64)
+        eval_X = np.array(
+            [[r[c] for c in self.feature_cols] for r in eval_records], dtype=np.float64
+        )
         eval_y = np.array([r[self.target_col] for r in eval_records])
         eval_t = np.array([r[self.treatment_col] for r in eval_records])
+
+        merged_cfg = dict(self.default_hyperparameters)
+        if params_override:
+            merged_cfg.update(params_override)
+
+        gb_params = {
+            "n_estimators": int(merged_cfg.get("n_estimators", 200)),
+            "max_depth": int(merged_cfg.get("max_depth", 4)),
+            "learning_rate": float(merged_cfg.get("learning_rate", 0.05)),
+            "random_state": int(merged_cfg.get("random_state", 42)),
+        }
 
         try:
             from causalml.inference.meta import BaseXClassifier
             from sklearn.ensemble import GradientBoostingClassifier
 
-            learner = GradientBoostingClassifier(
-                n_estimators=200, max_depth=4, learning_rate=0.05,
-                **(params_override or {})
-            )
+            learner = GradientBoostingClassifier(**gb_params)
             self.model = BaseXClassifier(learner=learner)
             self.model.fit(X=train_X, treatment=train_t, y=train_y)
-
+            self.model_variant = "causalml_x_learner"
             tau_eval = self.model.predict(X=eval_X).flatten()
         except ImportError:
-            # Fallback: simple difference-in-means per decile
             from sklearn.ensemble import GradientBoostingClassifier
 
-            model_t = GradientBoostingClassifier(n_estimators=100, max_depth=4)
-            model_c = GradientBoostingClassifier(n_estimators=100, max_depth=4)
+            def _fit_arm(X_arm: Any, y_arm: Any) -> Any:
+                unique = set(int(v) for v in y_arm)
+                if len(unique) < 2:
+                    prob = float(y_arm.mean()) if len(y_arm) > 0 else 0.0
+                    return _ConstantProbabilityModel(prob)
+                clf = GradientBoostingClassifier(**gb_params)
+                clf.fit(X_arm, y_arm)
+                return clf
 
             mask_t = train_t == 1
             mask_c = train_t == 0
-            model_t.fit(train_X[mask_t], train_y[mask_t])
-            model_c.fit(train_X[mask_c], train_y[mask_c])
+            model_t = _fit_arm(train_X[mask_t], train_y[mask_t])
+            model_c = _fit_arm(train_X[mask_c], train_y[mask_c])
 
             self.model = {"treatment": model_t, "control": model_c}
-
+            self.model_variant = "sklearn_t_learner_fallback"
             tau_eval = model_t.predict_proba(eval_X)[:, 1] - model_c.predict_proba(eval_X)[:, 1]
 
-        # AUUC: Area Under Uplift Curve
         auuc = self._compute_auuc(tau_eval, eval_y, eval_t)
         qini = self._compute_qini(tau_eval, eval_y, eval_t)
 
         return {"auuc": round(auuc, 6), "qini_coefficient": round(qini, 6)}
 
     @staticmethod
-    def _compute_auuc(tau: Any, y: Any, t: Any) -> float:
-        import numpy as np
-        sorted_idx = np.argsort(-tau)
-        y_sorted = y[sorted_idx]
-        t_sorted = t[sorted_idx]
-        n = len(y)
-        cum_uplift = 0.0
+    def _compute_auuc(tau: Sequence[float], y: Sequence[float], t: Sequence[int]) -> float:
+        """Compute Area Under Uplift Curve (zero external deps, NumPy 1.x/2.x safe)."""
+        pairs = sorted(
+            zip(
+                (float(v) for v in tau),
+                (float(v) for v in y),
+                (int(v) for v in t),
+            ),
+            key=lambda item: item[0],
+            reverse=True,
+        )
+        if not pairs:
+            return 0.0
+
         n_t = 0
         n_c = 0
         y_t = 0.0
         y_c = 0.0
-        auuc_values = []
-        for i in range(n):
-            if t_sorted[i] == 1:
+        auuc_values: list[float] = []
+        for _, yi, ti in pairs:
+            if ti == 1:
                 n_t += 1
-                y_t += y_sorted[i]
+                y_t += yi
             else:
                 n_c += 1
-                y_c += y_sorted[i]
+                y_c += yi
             lift = (y_t / max(n_t, 1)) - (y_c / max(n_c, 1))
             auuc_values.append(lift)
-        return float(np.mean(auuc_values)) if auuc_values else 0.0
+        return float(sum(auuc_values) / len(auuc_values))
 
     @staticmethod
-    def _compute_qini(tau: Any, y: Any, t: Any) -> float:
-        import numpy as np
-        sorted_idx = np.argsort(-tau)
-        y_sorted = y[sorted_idx]
-        t_sorted = t[sorted_idx]
-        n = len(y)
-        n_t_total = int(t.sum())
-        n_c_total = n - n_t_total
+    def _compute_qini(tau: Sequence[float], y: Sequence[float], t: Sequence[int]) -> float:
+        """Compute scale-invariant normalized Qini coefficient above random targeting."""
+        pairs = sorted(
+            zip(
+                (float(v) for v in tau),
+                (float(v) for v in y),
+                (int(v) for v in t),
+            ),
+            key=lambda item: item[0],
+            reverse=True,
+        )
+        n = len(pairs)
+        if n == 0:
+            return 0.0
+
+        n_t_total = sum(1 for _, _, ti in pairs if ti == 1)
+        if n_t_total == 0:
+            return 0.0
+
         cum_y_t = 0.0
         cum_y_c = 0.0
         cum_n_t = 0
         cum_n_c = 0
-        qini_curve = [0.0]
-        for i in range(n):
-            if t_sorted[i] == 1:
+        qini_curve: list[float] = [0.0]
+        for _, yi, ti in pairs:
+            if ti == 1:
                 cum_n_t += 1
-                cum_y_t += y_sorted[i]
+                cum_y_t += yi
             else:
                 cum_n_c += 1
-                cum_y_c += y_sorted[i]
+                cum_y_c += yi
             q = cum_y_t - cum_y_c * (cum_n_t / max(cum_n_c, 1))
             qini_curve.append(q)
-        return float(np.trapz(qini_curve) / max(n, 1))
+
+        # Excess area above random targeting line normalized by n * n_t_total (scale-invariant)
+        area_model = sum(
+            0.5 * (qini_curve[i] + qini_curve[i + 1]) for i in range(len(qini_curve) - 1)
+        )
+        area_random = 0.5 * n * qini_curve[-1]
+        return float((area_model - area_random) / (n * n_t_total))
 
     def save_artifact(self, output_dir: str | Path) -> Path:
+        if self.model is None:
+            raise RuntimeError(f"[{self.model_name}] Cannot save artifact before fit() is called.")
         import pickle
+
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
         model_path = out / "uplift_model.pkl"
-        with open(model_path, "wb") as f:
+        with model_path.open("wb") as f:
             pickle.dump(self.model, f)
         meta_path = out / "uplift_model_meta.json"
-        meta_path.write_text(json.dumps({
-            "model_name": self.model_name,
-            "feature_cols": self.feature_cols,
-            "target_col": self.target_col,
-            "treatment_col": self.treatment_col,
-        }, indent=2), encoding="utf-8")
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "model_name": self.model_name,
+                    "model_variant": self.model_variant,
+                    "feature_cols": self.feature_cols,
+                    "target_col": self.target_col,
+                    "treatment_col": self.treatment_col,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
         return model_path

@@ -9,7 +9,15 @@ import pytest
 from src.utils.config_loader import load_yaml_config
 from src.utils.feature_schema import FeatureSchemaRegistry
 from src.utils.mlflow_config import initialize_experiments
-from src.utils.storage import StorageConfig, read_tabular_records, write_tabular_records
+from src.utils.storage import (
+    StorageConfig,
+    checkpoint_exists,
+    get_storage_config,
+    load_checkpoint,
+    read_tabular_records,
+    save_checkpoint,
+    write_tabular_records,
+)
 
 
 def test_load_all_yaml_configs() -> None:
@@ -103,3 +111,71 @@ def test_mlflow_experiment_initialization(tmp_path: Path, monkeypatch: pytest.Mo
     assert len(exps) == 7
     assert "intent_classifier" in exps
     assert "llm_dpo" in exps
+
+
+def test_storage_gdrive_backend_and_checkpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gdrive_root = tmp_path / "MyDrive" / "cart-abandonment"
+    monkeypatch.setenv("STORAGE_BACKEND", "gdrive")
+    monkeypatch.setenv("GDRIVE_ROOT", str(gdrive_root))
+
+    cfg = get_storage_config()
+    assert cfg.backend == "gdrive"
+    resolved = cfg.resolve_uri("processed/ml/intent_train.parquet")
+    assert Path(resolved) == gdrive_root / "processed" / "ml" / "intent_train.parquet"
+
+    cp_dir = tmp_path / "checkpoints"
+    assert checkpoint_exists("stage_1", cp_dir) is False
+    saved_path = save_checkpoint("stage_1", {"step": 1, "rows": 42}, cp_dir)
+    assert saved_path.exists()
+    assert checkpoint_exists("stage_1", cp_dir) is True
+    loaded = load_checkpoint("stage_1", cp_dir)
+    assert loaded["step"] == 1
+    assert loaded["rows"] == 42
+
+    with pytest.raises(ValueError, match="Invalid checkpoint name"):
+        save_checkpoint("../escape", {"bad": True}, cp_dir)
+
+
+def test_feature_schema_validates_treatment_and_duration_columns() -> None:
+    registry = FeatureSchemaRegistry.from_yaml("configs/feature_schema.yaml")
+
+    uplift_spec = registry.get("uplift_model")
+    valid_uplift = {
+        "treatment": 1,
+        "recency": 3,
+        "history": 120.0,
+        "mens": 1,
+        "womens": 0,
+        "newbie": 0,
+        "zip_urban": 1,
+        "zip_surburban": 0,
+        "zip_rural": 0,
+        "channel_web": 1,
+        "channel_phone": 0,
+        "channel_multichannel": 0,
+        "conversion": 1,
+    }
+    assert uplift_spec.validate_records([valid_uplift]) == []
+
+    bad_uplift = dict(valid_uplift, treatment=2)
+    uplift_errors = uplift_spec.validate_records([bad_uplift])
+    assert any("treatment" in err for err in uplift_errors)
+
+    missing_treat = {k: v for k, v in valid_uplift.items() if k != "treatment"}
+    assert any("treatment" in err for err in uplift_spec.validate_records([missing_treat]))
+
+    timing_spec = registry.get("timing_optimizer")
+    valid_timing = {
+        "hours_until_return": 12.5,
+        "abandon_hour": 14,
+        "abandon_day_of_week": 2,
+        "is_weekend": 0,
+        "cart_total_value": 150.0,
+        "prior_sessions_count": 2,
+        "preferred_active_hour": 19,
+        "event_returned": 1,
+    }
+    assert timing_spec.validate_records([valid_timing]) == []
+
+    bad_timing = dict(valid_timing, hours_until_return=-3.0)
+    assert any("hours_until_return" in err for err in timing_spec.validate_records([bad_timing]))

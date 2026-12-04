@@ -7,6 +7,7 @@ import csv
 import random
 import shutil
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -305,23 +306,18 @@ def download_from_kagglehub(dataset: str, output_dir: Path) -> Path:
         import kagglehub
     except ImportError:
         print("Installing kagglehub...")
-        subprocess.check_call(["pip", "install", "-q", "kagglehub"])
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "kagglehub"])
         import kagglehub
 
-    KAGGLEHUB_DATASETS = {
-        "rees46": "mkechinov/ecommerce-behavior-data-from-multi-category-store",
-        "hillstrom": "mikekinnett/hillstrom",
-    }
+    if dataset not in KAGGLE_DATASETS:
+        raise ValueError(f"Unknown dataset: {dataset}. Available: {list(KAGGLE_DATASETS.keys())}")
 
-    if dataset not in KAGGLEHUB_DATASETS:
-        raise ValueError(f"Unknown dataset: {dataset}. Available: {list(KAGGLEHUB_DATASETS.keys())}")
-
-    slug = KAGGLEHUB_DATASETS[dataset]
+    slug, subdir = KAGGLE_DATASETS[dataset]
     print(f"[Kaggle] Downloading {slug}...")
     download_path = kagglehub.dataset_download(slug)
 
-    # Copy/link to expected output directory
-    target = output_dir / dataset
+    # Copy CSV files into the expected raw subdirectory
+    target = output_dir / subdir
     target.mkdir(parents=True, exist_ok=True)
 
     src_path = Path(download_path)
@@ -374,8 +370,11 @@ def main() -> None:
             print(f"  - {key}: {file_path}")
         return
 
-    if args.kaggle and args.dataset:
-        download_from_kagglehub(args.dataset, Path(args.output_dir or args.raw_dir))
+    if args.kaggle:
+        targets = list(KAGGLE_DATASETS.keys()) if args.dataset == "all" else [args.dataset]
+        out_root = Path(args.output_dir or args.raw_dir)
+        for key in targets:
+            download_from_kagglehub(key, out_root)
         return
 
     targets = list(KAGGLE_DATASETS.keys()) if args.dataset == "all" else [args.dataset]

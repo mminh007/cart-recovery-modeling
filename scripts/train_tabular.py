@@ -55,6 +55,9 @@ def main() -> None:
     if result.get('artifact_path'):
         print(f"Artifact: {result['artifact_path']}")
 
+    if result.get("status") != "completed":
+        sys.exit(1)
+
 
 if __name__ == "__main__":
     main()

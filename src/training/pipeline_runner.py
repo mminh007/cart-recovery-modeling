@@ -141,16 +141,17 @@ def train_single_model(
             "eval_rows": len(eval_records),
             "elapsed_seconds": elapsed,
         }
-        
+
         if pipeline_status:
-            pipeline_status.update_stage(stage_name, "completed", **result)
-        
+            stage_payload = {k: v for k, v in result.items() if k != "status"}
+            pipeline_status.update_stage(stage_name, "completed", **stage_payload)
+
         # Free memory
         del train_records, eval_records, trainer
         gc.collect()
-        
+
         return result
-        
+
     except Exception as e:
         error_result = {
             "status": "failed",
@@ -159,7 +160,8 @@ def train_single_model(
             "elapsed_seconds": round(time.time() - start_time, 1),
         }
         if pipeline_status:
-            pipeline_status.update_stage(stage_name, "failed", **error_result)
+            stage_payload = {k: v for k, v in error_result.items() if k != "status"}
+            pipeline_status.update_stage(stage_name, "failed", **stage_payload)
         print(f"  ❌ FAILED: {e}")
         return error_result
 
@@ -200,21 +202,27 @@ def run_training_pipeline(config: TrainingConfig) -> dict[str, Any]:
         if result.get("status") == "completed" and "metrics" in result:
             evaluated[model_name] = result["metrics"]
     
+    gate_results: dict[str, Any] | None = None
     if evaluated and not config.skip_quality_gate_check:
         gate_results = check_all_quality_gates(evaluated, raise_on_blocking_failure=False)
-        pipeline_status.update_stage("quality_gates", 
+        pipeline_status.update_stage(
+            "quality_gates",
             "completed" if gate_results["all_blocking_passed"] else "failed",
-            **gate_results
+            **gate_results,
         )
-        print(f"\n[Pipeline] Quality Gates: {'✅ ALL PASSED' if gate_results['all_blocking_passed'] else '❌ FAILURES DETECTED'}")
+        print(
+            f"\n[Pipeline] Quality Gates: "
+            f"{'✅ ALL PASSED' if gate_results['all_blocking_passed'] else '❌ FAILURES DETECTED'}"
+        )
         if gate_results.get("blocking_failures"):
             for f in gate_results["blocking_failures"]:
                 print(f"  ❌ {f}")
-    
+
     summary = {
         "completed_at": datetime.now(timezone.utc).isoformat(),
         "models": all_results,
+        "quality_gates": gate_results,
         "status_file": str(status_path),
     }
-    
+
     return summary

@@ -14,9 +14,9 @@ class ChurnPredictorTrainer(BaseTabularTrainer):
 
     def __init__(self, schema_path: str | Path = "configs/feature_schema.yaml") -> None:
         super().__init__("churn_predictor", schema_path)
-        self.model = None
-        self.feature_cols = [f["name"] for f in self.spec.features]
-        self.target_col = self.spec.target["name"]
+        self.model: Any = None
+        self.feature_cols = list(self.spec.feature_names)
+        self.target_col = self.spec.target.name
 
     def fit(
         self,
@@ -24,10 +24,12 @@ class ChurnPredictorTrainer(BaseTabularTrainer):
         eval_records: list[dict[str, Any]],
         params_override: dict[str, Any] | None = None,
     ) -> dict[str, float]:
-        import xgboost as xgb
         import numpy as np
+        import xgboost as xgb
+        from sklearn.metrics import average_precision_score, roc_auc_score
 
         self.validate_training_data(train_records)
+        self.validate_eval_data(eval_records)
 
         train_X = np.array([[r[c] for c in self.feature_cols] for r in train_records])
         train_y = np.array([r[self.target_col] for r in train_records])
@@ -38,44 +40,53 @@ class ChurnPredictorTrainer(BaseTabularTrainer):
         neg_count = len(train_y) - pos_count
         scale_pos = neg_count / max(pos_count, 1)
 
-        default_params = {
+        params: dict[str, Any] = {
             "objective": "binary:logistic",
             "eval_metric": "auc",
             "max_depth": 6,
             "learning_rate": 0.05,
             "n_estimators": 500,
+            "early_stopping_rounds": 50,
             "scale_pos_weight": round(scale_pos, 2),
             "tree_method": "hist",
             "verbosity": 0,
         }
+        params.update(self.default_hyperparameters)
         if params_override:
-            default_params.update(params_override)
+            params.update(params_override)
 
-        early_stop = default_params.pop("early_stopping_rounds", 50)
-        self.model = xgb.XGBClassifier(**default_params)
+        self.model = xgb.XGBClassifier(**params)
         self.model.fit(
-            train_X, train_y,
+            train_X,
+            train_y,
             eval_set=[(eval_X, eval_y)],
             verbose=False,
         )
 
         preds = self.model.predict_proba(eval_X)[:, 1]
-        from sklearn.metrics import roc_auc_score, average_precision_score
-        auc_roc = roc_auc_score(eval_y, preds)
-        pr_auc = average_precision_score(eval_y, preds)
+        auc_roc = float(roc_auc_score(eval_y, preds))
+        pr_auc = float(average_precision_score(eval_y, preds))
 
         return {"auc_roc": round(auc_roc, 6), "pr_auc": round(pr_auc, 6)}
 
     def save_artifact(self, output_dir: str | Path) -> Path:
+        if self.model is None:
+            raise RuntimeError(f"[{self.model_name}] Cannot save artifact before fit() is called.")
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
         model_path = out / "churn_predictor.json"
         self.model.save_model(str(model_path))
-        
+
         meta_path = out / "churn_predictor_meta.json"
-        meta_path.write_text(json.dumps({
-            "model_name": self.model_name,
-            "feature_cols": self.feature_cols,
-            "target_col": self.target_col,
-        }, indent=2), encoding="utf-8")
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "model_name": self.model_name,
+                    "feature_cols": self.feature_cols,
+                    "target_col": self.target_col,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
         return model_path

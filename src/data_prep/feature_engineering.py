@@ -10,9 +10,9 @@ from typing import Any
 
 from src.data_prep.catalog_loader import export_catalog_jsonl
 from src.data_prep.hillstrom_processor import process_hillstrom_directory
-from src.data_prep.rees46_processor import process_rees46_directory
+from src.data_prep.rees46_processor import process_rees46_chunked, process_rees46_directory
 from src.utils.feature_schema import FeatureSchemaRegistry
-from src.utils.storage import write_tabular_records
+from src.utils.storage import count_tabular_records, write_tabular_records
 
 DATASET_TO_SCHEMA_MODEL: dict[str, str] = {
     "intent_train": "intent_classifier",
@@ -34,6 +34,11 @@ def run_feature_pipeline(
     llm_output_dir: str | Path = "data/processed/llm",
     schema_path: str | Path = "configs/feature_schema.yaml",
     max_rees46_rows: int | None = None,
+    use_chunked: bool = False,
+    chunk_size: int = 2_000_000,
+    n_partitions: int = 4,
+    n_workers: int = 1,
+    checkpoint_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Process all raw datasets, enforce feature_schema.yaml contract, and export Parquet tables."""
     raw_root = Path(raw_dir)
@@ -43,15 +48,34 @@ def run_feature_pipeline(
     llm_out.mkdir(parents=True, exist_ok=True)
 
     registry = FeatureSchemaRegistry.from_yaml(schema_path)
-
-    all_tables: dict[str, list[dict[str, Any]]] = {}
-    all_tables.update(
-        process_rees46_directory(raw_root / "rees46", max_rows_per_file=max_rees46_rows)
-    )
-    all_tables.update(process_hillstrom_directory(raw_root / "hillstrom"))
-
     exported_files: dict[str, dict[str, Any]] = {}
-    for table_name, records in all_tables.items():
+
+    if use_chunked:
+        chunked_paths = process_rees46_chunked(
+            rees46_dir=raw_root / "rees46",
+            output_dir=ml_out,
+            chunk_size=chunk_size,
+            n_partitions=n_partitions,
+            n_workers=n_workers,
+            checkpoint_dir=checkpoint_dir,
+            max_rows_per_file=max_rees46_rows,
+            schema_path=schema_path,
+        )
+        for table_name, out_path_str in chunked_paths.items():
+            exported_files[table_name] = {
+                "path": out_path_str,
+                "rows": count_tabular_records(out_path_str),
+                "schema_model": DATASET_TO_SCHEMA_MODEL[table_name],
+            }
+        remaining_tables = process_hillstrom_directory(raw_root / "hillstrom")
+    else:
+        remaining_tables = {}
+        remaining_tables.update(
+            process_rees46_directory(raw_root / "rees46", max_rows_per_file=max_rees46_rows)
+        )
+        remaining_tables.update(process_hillstrom_directory(raw_root / "hillstrom"))
+
+    for table_name, records in remaining_tables.items():
         schema_key = DATASET_TO_SCHEMA_MODEL[table_name]
         spec = registry.get(schema_key)
         errors = spec.validate_records(records, require_target=True)
@@ -78,6 +102,7 @@ def run_feature_pipeline(
     summary = {
         "completed_at": datetime.now(timezone.utc).isoformat(),
         "schema_version": registry.schema_version,
+        "chunked_mode": use_chunked,
         "tables": exported_files,
         "vietnamese_catalog_items": catalog_count,
     }
@@ -93,6 +118,11 @@ def main() -> None:
     parser.add_argument("--llm-output-dir", type=Path, default=Path("data/processed/llm"))
     parser.add_argument("--schema-path", type=Path, default=Path("configs/feature_schema.yaml"))
     parser.add_argument("--max-rees46-rows", type=int, default=None)
+    parser.add_argument("--chunked", action="store_true", help="Use chunked partitioned REES46 processor")
+    parser.add_argument("--chunk-size", type=int, default=2_000_000)
+    parser.add_argument("--n-partitions", type=int, default=4)
+    parser.add_argument("--n-workers", type=int, default=1)
+    parser.add_argument("--checkpoint-dir", type=Path, default=None)
     args = parser.parse_args()
 
     summary = run_feature_pipeline(
@@ -101,6 +131,11 @@ def main() -> None:
         llm_output_dir=args.llm_output_dir,
         schema_path=args.schema_path,
         max_rees46_rows=args.max_rees46_rows,
+        use_chunked=args.chunked,
+        chunk_size=args.chunk_size,
+        n_partitions=args.n_partitions,
+        n_workers=args.n_workers,
+        checkpoint_dir=args.checkpoint_dir,
     )
     print(f"Feature engineering completed ({len(summary['tables'])} tables):")
     for t_name, meta in summary["tables"].items():
