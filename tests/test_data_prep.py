@@ -335,3 +335,93 @@ def test_process_rees46_chunked_partial_resume_parity_and_fingerprint_guard(tmp_
     (corrupt_dir / "pipeline_checkpoint.json").write_text("", encoding="utf-8")
     recovered = CheckpointManager(corrupt_dir)
     assert recovered.completed_count == 0
+
+
+def test_rees46_right_censoring_and_adaptive_churn_cutoff(tmp_path: Path) -> None:
+    from src.utils.feature_schema import FeatureSchemaRegistry
+
+    rees_dir = tmp_path / "rees46_long"
+    rees_dir.mkdir(parents=True)
+    csv_file = rees_dir / "2019-Oct-span25d.csv"
+
+    with csv_file.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow([
+            "event_time",
+            "event_type",
+            "product_id",
+            "category_id",
+            "category_code",
+            "brand",
+            "price",
+            "user_id",
+            "user_session",
+        ])
+        # Build a 25-day span: Oct 1 -> Oct 26
+        # Users 101..106 abandon carts early (Oct 3..Oct 10) -> MUST be included
+        for i, uid in enumerate(range(101, 107)):
+            day = 3 + i
+            writer.writerow([
+                f"2019-10-{day:02d} 10:00:00 UTC", "view", 1000 + i, 1, "electronics.smartphone", "apple", "500.00", uid, f"early-{uid}"
+            ])
+            writer.writerow([
+                f"2019-10-{day:02d} 10:02:00 UTC", "view", 1000 + i, 1, "electronics.smartphone", "apple", "500.00", uid, f"early-{uid}"
+            ])
+            writer.writerow([
+                f"2019-10-{day:02d} 10:05:00 UTC", "cart", 1000 + i, 1, "electronics.smartphone", "apple", "500.00", uid, f"early-{uid}"
+            ])
+            if i % 2 == 0:
+                # Active again after Oct 12 (non-churned in 14d window Oct 12..Oct 26)
+                writer.writerow([
+                    f"2019-10-{day + 12:02d} 12:00:00 UTC", "purchase", 1000 + i, 1, "electronics.smartphone", "apple", "500.00", uid, f"ret-{uid}"
+                ])
+
+        # User 201 abandons cart on Oct 23 (within last 7 days before Oct 26 max_ts) -> MUST be right-censored
+        writer.writerow([
+            "2019-10-23 15:00:00 UTC", "view", 2001, 2, "apparel.shoes", "nike", "80.00", 201, "censored-sess"
+        ])
+        writer.writerow([
+            "2019-10-23 15:02:00 UTC", "cart", 2001, 2, "apparel.shoes", "nike", "80.00", 201, "censored-sess"
+        ])
+        # Anchor end of dataset at Oct 26 15:00 UTC
+        writer.writerow([
+            "2019-10-26 15:00:00 UTC", "view", 2002, 2, "apparel.shoes", "nike", "80.00", 202, "end-anchor"
+        ])
+
+    in_mem = process_rees46_directory(rees_dir)
+    all_intent = in_mem["intent_train"] + in_mem["intent_eval"]
+    all_timing = in_mem["timing_train"] + in_mem["timing_eval"]
+    all_churn = in_mem["churn_train"] + in_mem["churn_eval"]
+
+    # Right-censoring: censored-sess (Oct 23, within 7d of Oct 26) MUST NOT appear in intent or timing
+    intent_sessions = {r["user_session"] for r in all_intent}
+    timing_sessions = {r["user_session"] for r in all_timing}
+    assert "censored-sess" not in intent_sessions
+    assert "censored-sess" not in timing_sessions
+    assert "early-101" in intent_sessions
+
+    # Adaptive end-anchored churn cutoff for 25-day span: cutoff_ts == max_ts - 14 days == 2019-10-12 15:00:00+00:00
+    assert all(r["cutoff_time"] == "2019-10-12T15:00:00+00:00" for r in all_churn)
+
+    # New v1.1.0 schema validation must pass on generated tables
+    registry = FeatureSchemaRegistry.from_yaml("configs/feature_schema.yaml")
+    assert registry.get("intent_classifier").validate_records(all_intent, require_target=True) == []
+    assert registry.get("churn_predictor").validate_records(all_churn, require_target=True) == []
+
+    # Check chunked parity including new features, right-censoring & churn split
+    out_dir = tmp_path / "chunked_out"
+    cp_dir = tmp_path / "cp"
+    paths = process_rees46_chunked(
+        rees46_dir=rees_dir,
+        output_dir=out_dir,
+        chunk_size=5,
+        n_partitions=3,
+        n_workers=2,
+        checkpoint_dir=cp_dir,
+        schema_path="configs/feature_schema.yaml",
+    )
+    for base in ("intent", "churn", "timing"):
+        chunked_all = read_tabular_records(paths[f"{base}_train"]) + read_tabular_records(
+            paths[f"{base}_eval"]
+        )
+        assert chunked_all == in_mem[f"{base}_train"] + in_mem[f"{base}_eval"]

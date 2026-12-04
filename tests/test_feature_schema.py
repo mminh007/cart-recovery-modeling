@@ -34,7 +34,7 @@ def test_load_all_yaml_configs() -> None:
 
 def test_feature_schema_registry_loads_all_five_models() -> None:
     registry = FeatureSchemaRegistry.from_yaml("configs/feature_schema.yaml")
-    assert registry.schema_version == "1.0.0"
+    assert registry.schema_version == "1.1.0"
     expected_models = {
         "intent_classifier",
         "churn_predictor",
@@ -46,7 +46,32 @@ def test_feature_schema_registry_loads_all_five_models() -> None:
 
     intent_spec = registry.get("intent_classifier")
     assert intent_spec.target.name == "purchased_within_7d"
-    assert len(intent_spec.features) == 17
+    assert len(intent_spec.features) == 21
+    assert "has_removed_from_cart" not in intent_spec.feature_names
+    assert {
+        "session_unique_products",
+        "views_per_unique_product",
+        "is_electronics",
+        "cart_price_vs_cat_median",
+        "prior_total_spend",
+    }.issubset(intent_spec.feature_names)
+
+    churn_spec = registry.get("churn_predictor")
+    assert churn_spec.target.name == "churned_30d"
+    assert len(churn_spec.features) == 19
+    assert {
+        "active_span_days",
+        "active_days",
+        "unique_products",
+        "unique_categories",
+        "unique_brands",
+        "std_price_viewed",
+        "price_vs_cat_median",
+        "avg_session_dur_sec",
+        "views_per_unique_product",
+        "recency_to_tenure_ratio",
+        "momentum_3d_ratio",
+    }.issubset(churn_spec.feature_names)
 
 
 def test_feature_schema_validation_catches_invalid_rows() -> None:
@@ -58,14 +83,18 @@ def test_feature_schema_validation_catches_invalid_rows() -> None:
         "session_views_count": 5,
         "session_categories_count": 2,
         "session_brands_count": 2,
+        "session_unique_products": 3,
+        "views_per_unique_product": 1.67,
         "cart_items_count": 1,
         "cart_total_value": 299.99,
         "cart_avg_price": 299.99,
         "cart_max_price": 299.99,
-        "has_removed_from_cart": 0,
+        "is_electronics": 1,
+        "cart_price_vs_cat_median": 1.15,
         "prior_sessions_count": 3,
         "prior_views_count": 12,
         "prior_purchases_count": 1,
+        "prior_total_spend": 199.0,
         "prior_conversion_rate": 0.33,
         "days_since_first_seen": 10.0,
         "event_hour": 21,

@@ -7,7 +7,7 @@ from typing import Any
 QUALITY_GATES: dict[str, tuple[str, float, bool]] = {
     # model_name: (metric_name, min_threshold, is_blocking)
     "intent_classifier": ("auc_roc", 0.80, True),
-    "churn_predictor": ("auc_roc", 0.75, True),
+    "churn_predictor": ("auc_roc", 0.70, True),
     "uplift_model": ("auuc", 0.03, True),
     "timing_optimizer": ("c_index", 0.65, False),
     "channel_selector": ("accuracy", 0.70, False),

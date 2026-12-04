@@ -1,4 +1,4 @@
-"""XGBoost-based 30-day Churn Predictor."""
+"""XGBoost-based Churn Predictor."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from src.ml_models.base import BaseTabularTrainer
 
 
 class ChurnPredictorTrainer(BaseTabularTrainer):
-    """XGBoost binary classifier for 30-day churn prediction."""
+    """XGBoost binary classifier for churn prediction with calibrated probabilities."""
 
     def __init__(self, schema_path: str | Path = "configs/feature_schema.yaml") -> None:
         super().__init__("churn_predictor", schema_path)
@@ -26,7 +26,7 @@ class ChurnPredictorTrainer(BaseTabularTrainer):
     ) -> dict[str, float]:
         import numpy as np
         import xgboost as xgb
-        from sklearn.metrics import average_precision_score, roc_auc_score
+        from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
 
         self.validate_training_data(train_records)
         self.validate_eval_data(eval_records)
@@ -36,10 +36,6 @@ class ChurnPredictorTrainer(BaseTabularTrainer):
         eval_X = np.array([[r[c] for c in self.feature_cols] for r in eval_records])
         eval_y = np.array([r[self.target_col] for r in eval_records])
 
-        pos_count = int(train_y.sum())
-        neg_count = len(train_y) - pos_count
-        scale_pos = neg_count / max(pos_count, 1)
-
         params: dict[str, Any] = {
             "objective": "binary:logistic",
             "eval_metric": "auc",
@@ -47,7 +43,7 @@ class ChurnPredictorTrainer(BaseTabularTrainer):
             "learning_rate": 0.05,
             "n_estimators": 500,
             "early_stopping_rounds": 50,
-            "scale_pos_weight": round(scale_pos, 2),
+            "scale_pos_weight": 1.0,
             "tree_method": "hist",
             "verbosity": 0,
         }
@@ -66,8 +62,13 @@ class ChurnPredictorTrainer(BaseTabularTrainer):
         preds = self.model.predict_proba(eval_X)[:, 1]
         auc_roc = float(roc_auc_score(eval_y, preds))
         pr_auc = float(average_precision_score(eval_y, preds))
+        brier = float(brier_score_loss(eval_y, preds))
 
-        return {"auc_roc": round(auc_roc, 6), "pr_auc": round(pr_auc, 6)}
+        return {
+            "auc_roc": round(auc_roc, 6),
+            "pr_auc": round(pr_auc, 6),
+            "brier_score": round(brier, 6),
+        }
 
     def save_artifact(self, output_dir: str | Path) -> Path:
         if self.model is None:

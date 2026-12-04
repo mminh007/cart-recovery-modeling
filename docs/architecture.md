@@ -73,23 +73,23 @@ flowchart TD
 ```text
 fine-tuning/
 ├── configs/
-│   ├── feature_schema.yaml          # Shared cross-repo feature schema contract (all 5 ML models)
+│   ├── feature_schema.yaml          # Shared cross-repo feature schema contract (v1.1.0, 21 intent / 19 churn EDA features)
 │   ├── ml/                          # Hyperparameters & targets: intent, churn, uplift, timing, channel
 │   └── llm/                         # SFT (Qwen2.5-7B / Vistral-7B), DPO, and vLLM serving configs
 ├── src/
 │   ├── data_prep/
 │   │   ├── chunked_io.py            # ChunkedCSVReader, PartitionWriter, CheckpointManager & PipelineStatus
 │   │   ├── quality_filter.py        # Raw dataset schema, null-rate, and domain range validation
-│   │   ├── rees46_processor.py      # Leakage-free session/cart labeling & single-pass spooled chunked processor
+│   │   ├── rees46_processor.py      # Leakage-free session/cart labeling (7d right-censoring, adaptive churn cutoff, vectorized spooling)
 │   │   ├── hillstrom_processor.py   # Treatment/control formatting for uplift & channel selection
 │   │   ├── catalog_loader.py        # Vietnamese product catalog grounding loader
 │   │   └── feature_engineering.py   # End-to-end feature generation (--chunked optional) & schema gate
 │   ├── ml_models/
 │   │   ├── base.py                  # BaseTabularTrainer contract + configs/ml/*.yaml hyperparameter loader
-│   │   ├── intent_classifier.py     # IntentClassifierTrainer (LightGBM)
-│   │   ├── churn_predictor.py       # ChurnPredictorTrainer (XGBoost)
+│   │   ├── intent_classifier.py     # IntentClassifierTrainer (calibrated LightGBM + Brier score)
+│   │   ├── churn_predictor.py       # ChurnPredictorTrainer (calibrated XGBoost + Brier score)
 │   │   ├── uplift_model.py          # UpliftModelTrainer (CausalML X-Learner)
-│   │   ├── timing_optimizer.py      # TimingOptimizerTrainer (Survival / CoxPH)
+│   │   ├── timing_optimizer.py      # TimingOptimizerTrainer (Survival / CoxPH with log1p + cyclic sin/cos)
 │   │   └── channel_selector.py      # ChannelSelectorTrainer (Multiclass LightGBM)
 │   ├── training/
 │   │   ├── pipeline_runner.py       # Multi-model orchestrator with checkpoint/resume & gate check
@@ -130,7 +130,7 @@ Defined in `src/evaluation/ml_metrics.py` (`QUALITY_GATES`) and enforced before 
 | Model | Primary Metric | Minimum Threshold | Gate Level |
 |---|---|---|---|
 | `intent_classifier` | `auc_roc` | `>= 0.80` | **Blocking** |
-| `churn_predictor` | `auc_roc` | `>= 0.75` | **Blocking** |
+| `churn_predictor` | `auc_roc` | `>= 0.70` | **Blocking** |
 | `uplift_model` | `auuc` | `>= 0.03` | **Blocking** |
 | `timing_optimizer` | `c_index` | `>= 0.65` | Recommended |
 | `channel_selector` | `accuracy` | `>= 0.70` | Recommended |

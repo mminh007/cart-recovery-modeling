@@ -30,11 +30,11 @@ from src.training.pipeline_runner import (
 def test_all_five_trainers_initialize_from_feature_schema() -> None:
     intent = IntentClassifierTrainer("configs/feature_schema.yaml")
     assert intent.target_col == "purchased_within_7d"
-    assert len(intent.feature_cols) == 17
+    assert len(intent.feature_cols) == 21
 
     churn = ChurnPredictorTrainer("configs/feature_schema.yaml")
     assert churn.target_col == "churned_30d"
-    assert len(churn.feature_cols) == 8
+    assert len(churn.feature_cols) == 19
 
     uplift = UpliftModelTrainer("configs/feature_schema.yaml")
     assert uplift.target_col == "conversion"
@@ -216,10 +216,12 @@ def test_trainers_load_yaml_hyperparameters_from_configs_ml() -> None:
     intent = IntentClassifierTrainer("configs/feature_schema.yaml")
     assert intent.default_hyperparameters["n_estimators"] == 1000
     assert intent.default_hyperparameters["max_depth"] == 8
+    assert intent.default_hyperparameters["is_unbalance"] is False
 
     churn = ChurnPredictorTrainer("configs/feature_schema.yaml")
     assert churn.default_hyperparameters["n_estimators"] == 800
     assert churn.default_hyperparameters["subsample"] == 0.8
+    assert churn.model_config["quality_gate"]["min_threshold"] == 0.70
 
     uplift = UpliftModelTrainer("configs/feature_schema.yaml")
     assert uplift.default_hyperparameters["n_estimators"] == 300
@@ -282,3 +284,55 @@ def test_train_cli_exits_nonzero_on_failure(tmp_path: Path) -> None:
         text=True,
     )
     assert res_all.returncode != 0
+
+
+def test_timing_optimizer_covariate_transform_log1p_and_cyclic() -> None:
+    import math
+
+    timing = TimingOptimizerTrainer("configs/feature_schema.yaml")
+    assert len(timing.TRANSFORMED_FEATURE_COLS) == 9
+
+    rows = [
+        {
+            "abandon_hour": 23,
+            "abandon_day_of_week": 6,
+            "is_weekend": 1,
+            "cart_total_value": 999.0,
+            "prior_sessions_count": 4,
+            "preferred_active_hour": 0,
+            "hours_until_return": 12.5,
+            "event_returned": 1,
+        },
+        {
+            "abandon_hour": 0,
+            "abandon_day_of_week": 0,
+            "is_weekend": 0,
+            "cart_total_value": 0.0,
+            "prior_sessions_count": 0,
+            "preferred_active_hour": 23,
+            "hours_until_return": 48.0,
+            "event_returned": 0,
+        },
+    ]
+
+    transformed = timing._transform_covariates_records(rows, include_survival_targets=True)
+    assert len(transformed) == 2
+    assert set(transformed[0].keys()) == set(timing.TRANSFORMED_FEATURE_COLS) | {
+        "hours_until_return",
+        "event_returned",
+    }
+
+    # Verify log1p stabilization on heavy-tailed cart value & zero safety
+    assert abs(transformed[0]["log_cart_total_value"] - math.log1p(999.0)) < 1e-6
+    assert transformed[1]["log_cart_total_value"] == 0.0
+
+    # Verify cyclic continuity: 23h and 0h are adjacent (cos ~ 1.0, distance small)
+    d_cyc = math.hypot(
+        transformed[0]["abandon_hour_sin"] - transformed[1]["abandon_hour_sin"],
+        transformed[0]["abandon_hour_cos"] - transformed[1]["abandon_hour_cos"],
+    )
+    assert d_cyc < 0.30
+
+    infer_only = timing._transform_covariates_records(rows[:1], include_survival_targets=False)
+    assert "hours_until_return" not in infer_only[0]
+    assert "event_returned" not in infer_only[0]

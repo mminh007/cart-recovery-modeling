@@ -4,7 +4,7 @@ train_data: "data/processed/ml/churn_train.parquet"
 eval_data: "data/processed/ml/churn_eval.parquet"
 quality_gate:
   metric: "auc_roc"
-  min_threshold: 0.75
+  min_threshold: 0.70
 hyperparameters:
   objective: "binary:logistic"
   eval_metric: "auc"

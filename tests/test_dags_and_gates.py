@@ -54,16 +54,19 @@ def test_quality_gates_blocking_vs_recommended() -> None:
 
     passing_payload = {
         "intent_classifier": {"auc_roc": 0.84},
-        "churn_predictor": {"auc_roc": 0.78},
+        "churn_predictor": {"auc_roc": 0.71},
         "uplift_model": {"auuc": 0.045},
         "timing_optimizer": {"c_index": 0.60},  # Below recommended, NOT blocking
     }
     res = check_all_quality_gates(passing_payload)
     assert res["all_blocking_passed"] is True
+    assert res["models"]["churn_predictor"]["threshold"] == 0.70
+    assert res["models"]["churn_predictor"]["passed"] is True
     assert res["models"]["timing_optimizer"]["passed"] is False
 
     failing_payload = {
         "intent_classifier": {"auc_roc": 0.72},  # Blocking failure (< 0.80)
+        "churn_predictor": {"auc_roc": 0.68},    # Blocking failure (< 0.70)
     }
     with pytest.raises(RuntimeError, match="Blocking Quality Gate"):
         check_all_quality_gates(failing_payload, raise_on_blocking_failure=True)

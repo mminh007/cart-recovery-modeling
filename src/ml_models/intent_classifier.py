@@ -1,6 +1,6 @@
 """LightGBM-based Purchase Intent Classifier.
 
-Predicts probability of purchase within 7 days after cart abandonment.
+Predicts calibrated probability of purchase within 7 days after cart abandonment.
 Uses configs/ml/intent_classifier.yaml for default hyperparameters.
 """
 
@@ -30,7 +30,7 @@ class IntentClassifierTrainer(BaseTabularTrainer):
     ) -> dict[str, float]:
         import lightgbm as lgb
         import numpy as np
-        from sklearn.metrics import average_precision_score, roc_auc_score
+        from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
 
         self.validate_training_data(train_records)
         self.validate_eval_data(eval_records)
@@ -47,7 +47,7 @@ class IntentClassifierTrainer(BaseTabularTrainer):
             "num_leaves": 63,
             "learning_rate": 0.05,
             "n_estimators": 500,
-            "is_unbalance": True,
+            "is_unbalance": False,
             "verbose": -1,
         }
         params.update(self.default_hyperparameters)
@@ -66,8 +66,13 @@ class IntentClassifierTrainer(BaseTabularTrainer):
         preds = self.model.predict_proba(eval_X)[:, 1]
         auc_roc = float(roc_auc_score(eval_y, preds))
         pr_auc = float(average_precision_score(eval_y, preds))
+        brier = float(brier_score_loss(eval_y, preds))
 
-        return {"auc_roc": round(auc_roc, 6), "pr_auc": round(pr_auc, 6)}
+        return {
+            "auc_roc": round(auc_roc, 6),
+            "pr_auc": round(pr_auc, 6),
+            "brier_score": round(brier, 6),
+        }
 
     def save_artifact(self, output_dir: str | Path) -> Path:
         if self.model is None:

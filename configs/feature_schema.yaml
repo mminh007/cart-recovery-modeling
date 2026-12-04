@@ -1,4 +1,4 @@
-schema_version: "1.0.0"
+schema_version: "1.1.0"
 project: "cart-abandonment-ai"
 description: "Shared feature contract between Repo 1 (Training) and Repo 2 (LangGraph Serving)"
 
@@ -29,6 +29,14 @@ models:
         dtype: "int"
         min_value: 0
         group: "session"
+      - name: "session_unique_products"
+        dtype: "int"
+        min_value: 1
+        group: "session"
+      - name: "views_per_unique_product"
+        dtype: "float"
+        min_value: 0.0
+        group: "session"
       - name: "cart_items_count"
         dtype: "int"
         min_value: 1
@@ -45,10 +53,14 @@ models:
         dtype: "float"
         min_value: 0.0
         group: "cart"
-      - name: "has_removed_from_cart"
+      - name: "is_electronics"
         dtype: "int"
         min_value: 0
         max_value: 1
+        group: "cart"
+      - name: "cart_price_vs_cat_median"
+        dtype: "float"
+        min_value: 0.0
         group: "cart"
       - name: "prior_sessions_count"
         dtype: "int"
@@ -61,6 +73,10 @@ models:
       - name: "prior_purchases_count"
         dtype: "int"
         min_value: 0
+        group: "historical"
+      - name: "prior_total_spend"
+        dtype: "float"
+        min_value: 0.0
         group: "historical"
       - name: "prior_conversion_rate"
         dtype: "float"
@@ -129,6 +145,52 @@ models:
       - name: "activity_trend_ratio"
         dtype: "float"
         min_value: 0.0
+        group: "trend"
+      - name: "active_span_days"
+        dtype: "float"
+        min_value: 0.0
+        group: "tenure"
+      - name: "active_days"
+        dtype: "int"
+        min_value: 1
+        group: "frequency"
+      - name: "unique_products"
+        dtype: "int"
+        min_value: 1
+        group: "diversity"
+      - name: "unique_categories"
+        dtype: "int"
+        min_value: 1
+        group: "diversity"
+      - name: "unique_brands"
+        dtype: "int"
+        min_value: 0
+        group: "diversity"
+      - name: "std_price_viewed"
+        dtype: "float"
+        min_value: 0.0
+        group: "monetary"
+      - name: "price_vs_cat_median"
+        dtype: "float"
+        min_value: 0.0
+        group: "monetary"
+      - name: "avg_session_dur_sec"
+        dtype: "float"
+        min_value: 0.0
+        group: "engagement"
+      - name: "views_per_unique_product"
+        dtype: "float"
+        min_value: 0.0
+        group: "engagement"
+      - name: "recency_to_tenure_ratio"
+        dtype: "float"
+        min_value: 0.0
+        max_value: 1.0
+        group: "trend"
+      - name: "momentum_3d_ratio"
+        dtype: "float"
+        min_value: 0.0
+        max_value: 1.0
         group: "trend"
 
   uplift_model:

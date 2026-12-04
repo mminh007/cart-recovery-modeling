@@ -15,7 +15,7 @@ hyperparameters:
   min_child_samples: 50
   subsample: 0.8
   colsample_bytree: 0.8
-  is_unbalance: true
+  is_unbalance: false
   n_estimators: 1000
   early_stopping_rounds: 50
   random_state: 42
