@@ -1,7 +1,9 @@
-"""Airflow DAG 2: Tabular ML Training Orchestration, Quality Gates & MLflow Registry.
+"""Airflow DAG 2: Versioned Tabular ML Training Orchestration, Quality Gates & MLflow Lineage.
 
-Coordinates model training execution (local worker, remote Colab artifact sync, or cloud runner),
-evaluates against blocking Quality Gates, and promotes qualifying models in MLflow Registry.
+Coordinates model training execution on a chosen preprocessed dataset version
+(either auto-triggered by cart_abandon_data_pipeline or selected manually via UI Param),
+isolates model outputs & checkpoints per version, evaluates blocking Quality Gates,
+and records dataset lineage in MLflow.
 """
 
 from __future__ import annotations
@@ -22,13 +24,66 @@ def _get_repo_root() -> Path:
     return Path(os.getenv("REPO_ROOT", str(_DEFAULT_REPO_ROOT)))
 
 
-def task_verify_processed_features(**context: Any) -> dict[str, int]:
-    """Verify all required processed feature tables exist before starting training."""
+def _resolve_training_context(context: dict[str, Any]) -> dict[str, Any]:
+    from src.utils.data_versioning import (
+        coerce_bool,
+        extract_airflow_param,
+        pull_task_xcom,
+        read_lineage_manifest,
+        resolve_preprocess_version,
+    )
+
+    xcom_data = pull_task_xcom(context, "verify_processed_features")
+    if xcom_data and "preprocess_version" in xcom_data and "preprocess_dir" in xcom_data:
+        return xcom_data
+
+    repo_root = _get_repo_root()
+    data_root = Path(os.getenv("DATA_ROOT", str(repo_root / "data")))
+    requested = extract_airflow_param(
+        context, "preprocess_version", env_key="PREPROCESS_VERSION", default="latest"
+    )
+    force_retrain = coerce_bool(
+        extract_airflow_param(context, "force_retrain", env_key="FORCE_RETRAIN", default=False),
+        default=False,
+    )
+    preprocess_version, preprocess_dir = resolve_preprocess_version(data_root, str(requested))
+    manifest = read_lineage_manifest(preprocess_dir)
+    return {
+        "preprocess_version": preprocess_version,
+        "preprocess_dir": str(preprocess_dir),
+        "raw_version": manifest.get("raw_version"),
+        "data_lineage_run_id": manifest.get("data_mlflow_run_id"),
+        "force_retrain": force_retrain,
+    }
+
+
+def task_verify_processed_features(**context: Any) -> dict[str, Any]:
+    """Sync available versions, verify 6 required Parquet tables, and read lineage manifest."""
+    from src.utils.data_versioning import (
+        coerce_bool,
+        extract_airflow_param,
+        read_lineage_manifest,
+        resolve_preprocess_version,
+        sync_airflow_variables,
+    )
     from src.utils.storage import read_tabular_records
 
     repo_root = _get_repo_root()
     data_root = Path(os.getenv("DATA_ROOT", str(repo_root / "data")))
-    ml_dir = data_root / "processed" / "ml"
+    sync_airflow_variables(data_root, init_auto_trigger_default=None)
+
+    requested = extract_airflow_param(
+        context, "preprocess_version", env_key="PREPROCESS_VERSION", default="latest"
+    )
+    force_retrain = coerce_bool(
+        extract_airflow_param(context, "force_retrain", env_key="FORCE_RETRAIN", default=False),
+        default=False,
+    )
+
+    preprocess_version, preprocess_dir = resolve_preprocess_version(data_root, str(requested))
+    ml_dir = preprocess_dir / "ml"
+    manifest = read_lineage_manifest(preprocess_dir)
+
     required = [
         "intent_train.parquet",
         "intent_eval.parquet",
@@ -42,28 +97,47 @@ def task_verify_processed_features(**context: Any) -> dict[str, int]:
         fpath = ml_dir / fname
         if not fpath.exists():
             raise FileNotFoundError(
-                f"Missing processed table {fpath}. Run 'cart_abandon_data_pipeline' first."
+                f"Missing processed table {fpath}. Run 'cart_abandon_data_pipeline' for '{preprocess_version}' first."
             )
         counts[fname] = len(read_tabular_records(fpath))
-    return counts
+
+    raw_version = manifest.get("raw_version")
+    data_lineage_run_id = manifest.get("data_mlflow_run_id")
+    return {
+        **counts,
+        "preprocess_version": preprocess_version,
+        "preprocess_dir": str(preprocess_dir),
+        "raw_version": raw_version,
+        "data_lineage_run_id": data_lineage_run_id,
+        "data_mlflow_run_id": data_lineage_run_id,
+        "force_retrain": force_retrain,
+    }
 
 
 def task_train_tabular_models(**context: Any) -> dict[str, Any]:
-    """Train all 5 independent Tabular ML models, export metrics, and log runs to MLflow."""
+    """Train all 5 independent Tabular ML models on the chosen preprocess version."""
     from src.training.pipeline_runner import TrainingConfig, run_training_pipeline
 
     repo_root = _get_repo_root()
-    data_root = Path(os.getenv("DATA_ROOT", str(repo_root / "data")))
     model_root = Path(os.getenv("MODEL_ROOT", str(repo_root / "models")))
-    ml_dir = data_root / "processed" / "ml"
+    ctx = _resolve_training_context(context)
+
+    preprocess_version = str(ctx["preprocess_version"])
+    preprocess_dir = Path(ctx["preprocess_dir"])
+    ml_dir = preprocess_dir / "ml"
+    version_model_dir = model_root / preprocess_version
 
     cfg = TrainingConfig(
         data_dir=ml_dir,
-        model_output_dir=model_root,
-        checkpoint_dir=ml_dir / "checkpoints",
+        model_output_dir=version_model_dir,
+        checkpoint_dir=version_model_dir / "checkpoints",
         schema_path=repo_root / "configs" / "feature_schema.yaml",
         enable_mlflow=True,
         metrics_output_path=ml_dir / "latest_eval_metrics.json",
+        raw_version=ctx.get("raw_version"),
+        preprocess_version=preprocess_version,
+        data_lineage_run_id=ctx.get("data_lineage_run_id"),
+        force_retrain=bool(ctx.get("force_retrain", False)),
     )
     summary = run_training_pipeline(cfg)
     model_results = summary.get("models", {})
@@ -78,19 +152,24 @@ def task_train_tabular_models(**context: Any) -> dict[str, Any]:
     return {
         "completed_models": list(model_results.keys()),
         "metrics_file": str(ml_dir / "latest_eval_metrics.json"),
-        "model_root": str(model_root),
+        "model_root": str(version_model_dir),
+        "preprocess_version": preprocess_version,
+        "raw_version": ctx.get("raw_version"),
     }
 
 
 def task_evaluate_quality_gates(**context: Any) -> dict[str, Any]:
-    """Check model evaluation report (from local run or synced Colab run) against blocking gates."""
+    """Check model evaluation report for the target preprocess version against blocking gates."""
     from src.evaluation.ml_metrics import check_all_quality_gates
 
-    repo_root = _get_repo_root()
-    data_root = Path(os.getenv("DATA_ROOT", str(repo_root / "data")))
-    metrics_file = data_root / "processed" / "ml" / "latest_eval_metrics.json"
+    ctx = _resolve_training_context(context)
+    metrics_file = Path(ctx["preprocess_dir"]) / "ml" / "latest_eval_metrics.json"
     if not metrics_file.exists():
-        return {"status": "awaiting_sprint2_training_metrics", "path": str(metrics_file)}
+        return {
+            "status": "awaiting_sprint2_training_metrics",
+            "path": str(metrics_file),
+            "preprocess_version": ctx["preprocess_version"],
+        }
 
     metrics_payload = json.loads(metrics_file.read_text(encoding="utf-8"))
     return check_all_quality_gates(metrics_payload, raise_on_blocking_failure=True)
@@ -98,6 +177,7 @@ def task_evaluate_quality_gates(**context: Any) -> dict[str, Any]:
 
 try:
     from airflow import DAG  # type: ignore[import-not-found]
+    from airflow.models.param import Param  # type: ignore[import-not-found]
     from airflow.operators.python import PythonOperator  # type: ignore[import-not-found]
 
     DEFAULT_ARGS = {
@@ -110,11 +190,25 @@ try:
     with DAG(
         dag_id="cart_abandon_ml_training",
         default_args=DEFAULT_ARGS,
-        description="Verify processed features, train 5 ML models, and enforce MLflow Quality Gates",
+        description="Verify versioned processed features, train 5 ML models, and enforce MLflow Quality Gates",
         schedule=None,
         start_date=datetime(2026, 1, 1),
         catchup=False,
-        tags=["cart-abandonment", "ml-training", "mlflow"],
+        params={
+            "preprocess_version": Param(
+                "latest",
+                type="string",
+                title="Preprocess Dataset Version",
+                description="Version folder under data/processed/ (e.g. 'latest', 'Abadon_data_preprocess_v0', or 'v0'). Check Airflow Variable AVAILABLE_PREPROCESS_VERSIONS.",
+            ),
+            "force_retrain": Param(
+                False,
+                type="boolean",
+                title="Force Retrain (Ignore Checkpoints)",
+                description="Reset checkpoints for this preprocess version and retrain all 5 models from scratch.",
+            ),
+        },
+        tags=["cart-abandonment", "ml-training", "mlflow", "versioned-lineage"],
     ) as dag:
         t_check_features = PythonOperator(
             task_id="verify_processed_features",

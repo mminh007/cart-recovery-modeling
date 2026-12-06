@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
+import shutil
 
 import pytest
 
 from dags.cart_abandonment_data_dag import (
+    task_check_auto_trigger,
     task_ensure_raw_data,
     task_log_dataset_lineage_mlflow,
     task_run_feature_engineering,
@@ -143,7 +146,9 @@ def test_ml_training_dag_and_llm_finetune_dag_end_to_end(
 
     train_res = task_train_tabular_models()
     assert len(train_res["completed_models"]) == 5
-    assert (data_root / "processed" / "ml" / "latest_eval_metrics.json").exists()
+    assert (
+        data_root / "processed" / "Abadon_data_preprocess_v0" / "ml" / "latest_eval_metrics.json"
+    ).exists()
 
     gate_res = task_evaluate_quality_gates()
     assert gate_res["all_blocking_passed"] is True
@@ -155,11 +160,21 @@ def test_ml_training_dag_and_llm_finetune_dag_end_to_end(
 
     sft_res = task_run_sft_finetune()
     assert sft_res["status"] == "completed"
-    assert (model_root / "qwen2.5-7b-cart-sft" / "adapter_config_manifest.json").exists()
+    assert (
+        model_root
+        / "Abadon_data_preprocess_v0"
+        / "qwen2.5-7b-cart-sft"
+        / "adapter_config_manifest.json"
+    ).exists()
 
     dpo_res = task_run_dpo_alignment()
     assert dpo_res["status"] == "completed"
-    assert (model_root / "qwen2.5-7b-cart-dpo" / "dpo_adapter_manifest.json").exists()
+    assert (
+        model_root
+        / "Abadon_data_preprocess_v0"
+        / "qwen2.5-7b-cart-dpo"
+        / "dpo_adapter_manifest.json"
+    ).exists()
 
     llm_gates = task_evaluate_llm_gates()
     assert llm_gates["all_passed"] is True
@@ -167,3 +182,104 @@ def test_ml_training_dag_and_llm_finetune_dag_end_to_end(
     # Verify offline MLflow fallback recorded runs across data, ML, and LLM experiments
     saved_runs = list((mlruns_root / "runs").glob("*.json"))
     assert len(saved_runs) >= 8
+
+
+def test_multi_version_progression_manual_cleanup_and_ui_toggle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts.download_datasets import generate_synthetic_demo_data
+
+    repo_root = Path(__file__).resolve().parents[1]
+    data_root = tmp_path / "data"
+    model_root = tmp_path / "models"
+    mlruns_root = tmp_path / "mlruns"
+
+    monkeypatch.setenv("REPO_ROOT", str(repo_root))
+    monkeypatch.setenv("DATA_ROOT", str(data_root))
+    monkeypatch.setenv("MODEL_ROOT", str(model_root))
+    monkeypatch.setenv("MLFLOW_LOCAL_DIR", str(mlruns_root))
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://127.0.0.1:59999")
+    monkeypatch.setenv("USE_SYNTHETIC_DEMO", "true")
+    monkeypatch.chdir(repo_root)
+
+    monkeypatch.setattr(
+        "src.training.pipeline_runner._import_trainer",
+        _make_stub_trainer,
+    )
+
+    # 1. Run v0 (synthetic demo bootstrap -> Abadon_data_raw_v0 -> Abadon_data_preprocess_v0)
+    ingest_v0 = task_ensure_raw_data()
+    assert ingest_v0["raw_version"] == "Abadon_data_raw_v0"
+    assert ingest_v0["preprocess_version"] == "Abadon_data_preprocess_v0"
+    assert task_validate_raw_data()["overall_passed"] is True
+    task_run_feature_engineering()
+    task_log_dataset_lineage_mlflow()
+
+    # 2. Externally prepare Abadon_data_raw_v1 and run DAG 1 tasks
+    generate_synthetic_demo_data(data_root / "raw" / "Abadon_data_raw_v1", seed=99, n_users=120)
+    ingest_v1 = task_ensure_raw_data()
+    assert ingest_v1["raw_version"] == "Abadon_data_raw_v1"
+    assert ingest_v1["preprocess_version"] == "Abadon_data_preprocess_v1"
+    assert task_validate_raw_data()["overall_passed"] is True
+    task_run_feature_engineering()
+    task_log_dataset_lineage_mlflow()
+
+    manifest_v1 = json.loads(
+        (data_root / "processed" / "Abadon_data_preprocess_v1" / "lineage_manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert manifest_v1["raw_version"] == "Abadon_data_raw_v1"
+    assert manifest_v1["preprocess_version"] == "Abadon_data_preprocess_v1"
+    assert manifest_v1["data_mlflow_run_id"]
+
+    # 3. Train explicitly on older v0 via dag_run.conf, then train on 'latest' (v1)
+    v0_conf = type("DR", (), {"conf": {"preprocess_version": "Abadon_data_preprocess_v0", "force_retrain": True}})()
+    counts_v0 = task_verify_processed_features(dag_run=v0_conf)
+    assert counts_v0["preprocess_version"] == "Abadon_data_preprocess_v0"
+    train_v0 = task_train_tabular_models(dag_run=v0_conf)
+    assert Path(train_v0["model_root"]) == model_root / "Abadon_data_preprocess_v0"
+    assert (model_root / "Abadon_data_preprocess_v0" / "intent_classifier" / "model.stub.json").exists()
+    assert task_evaluate_quality_gates(dag_run=v0_conf)["all_blocking_passed"] is True
+
+    counts_v1 = task_verify_processed_features()
+    assert counts_v1["preprocess_version"] == "Abadon_data_preprocess_v1"
+    train_v1 = task_train_tabular_models()
+    assert Path(train_v1["model_root"]) == model_root / "Abadon_data_preprocess_v1"
+    assert (model_root / "Abadon_data_preprocess_v1" / "intent_classifier" / "model.stub.json").exists()
+    assert task_evaluate_quality_gates()["all_blocking_passed"] is True
+
+    intent_runs = [
+        json.loads(p.read_text(encoding="utf-8"))
+        for p in (mlruns_root / "runs").glob("intent_classifier_*.json")
+        if p.read_text(encoding="utf-8")
+    ]
+    train_runs = [r for r in intent_runs if r.get("tags", {}).get("pipeline") == "tabular_ml"]
+    assert {r["params"]["preprocess_version"] for r in train_runs} == {
+        "Abadon_data_preprocess_v0",
+        "Abadon_data_preprocess_v1",
+    }
+    assert {r["params"]["raw_version"] for r in train_runs} == {
+        "Abadon_data_raw_v0",
+        "Abadon_data_raw_v1",
+    }
+    assert all(r["tags"].get("data_lineage_run_id") for r in train_runs)
+
+    # 4. Manual deletion of v0 must keep 'latest' working on v1 and fail clearly for v0
+    shutil.rmtree(data_root / "raw" / "Abadon_data_raw_v0")
+    shutil.rmtree(data_root / "processed" / "Abadon_data_preprocess_v0")
+
+    latest_after_delete = task_verify_processed_features()
+    assert latest_after_delete["preprocess_version"] == "Abadon_data_preprocess_v1"
+
+    with pytest.raises(FileNotFoundError, match="Abadon_data_preprocess_v1"):
+        task_verify_processed_features(dag_run=v0_conf)
+
+    # 5. Auto-trigger toggle matrix (global env/Variable fallback + per-run Param override)
+    monkeypatch.setenv("AUTO_TRIGGER_TRAINING", "true")
+    assert task_check_auto_trigger() is True
+    assert task_check_auto_trigger(params={"auto_trigger_training": "false"}) is False
+
+    monkeypatch.setenv("AUTO_TRIGGER_TRAINING", "false")
+    assert task_check_auto_trigger() is False
+    assert task_check_auto_trigger(params={"auto_trigger_training": "true"}) is True

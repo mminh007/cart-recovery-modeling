@@ -102,14 +102,15 @@ fine-tuning/
 │   ├── serving/                     # vLLM serving wrapper (planned Sprint 5)
 │   └── utils/
 │       ├── config_loader.py         # YAML config loader
+│       ├── data_versioning.py       # Versioned raw/preprocess resolution (Abadon_data_*_vN), lineage_manifest.json & Airflow toggle helpers
 │       ├── feature_schema.py        # Pydantic schema contract validator
 │       ├── mlflow_config.py         # Unified MLflow experiment setup & `log_run_to_mlflow` (with offline JSON fallback)
 │       ├── prompt_templates.py      # Strategy-specific Vietnamese prompt templates
 │       └── storage.py               # Storage abstraction (local / GDrive / S3 / GCS) & JSON checkpoints
 ├── dags/
-│   ├── cart_abandonment_data_dag.py      # DAG 1: Airflow ingestion, validation, feature engineering & MLflow lineage
-│   ├── cart_abandonment_training_dag.py  # DAG 2: Tabular ML 5-model training & blocking Quality Gates
-│   └── cart_abandonment_llm_dag.py       # DAG 3: Independent Vietnamese LLM SFT + DPO alignment & safety gates
+│   ├── cart_abandonment_data_dag.py      # DAG 1: Versioned ingestion/features, MLflow lineage & UI-toggleable training trigger
+│   ├── cart_abandonment_training_dag.py  # DAG 2: Version-selectable Tabular ML 5-model training & blocking Quality Gates
+│   └── cart_abandonment_llm_dag.py       # DAG 3: Version-aware Vietnamese LLM SFT + DPO alignment & safety gates
 ├── scripts/
 │   ├── download_datasets.py         # Kaggle & signal-rich synthetic demo dataset ingestion CLI
 │   ├── preprocess_rees46.py         # Chunked REES46 preprocessing CLI
@@ -149,7 +150,8 @@ LLM Safety & Controllability Gates (`LLM_QUALITY_GATES` in `src/llm_finetune/run
 
 ## 5. Compute & Storage Topology
 
-- **Local Development:** Docker Compose stack (`docker-compose.yml`) providing Postgres, MLflow Tracking/Registry (`:5000`), Airflow (`:8080`), and Jupyter Lab (`:8888`), with DVC (`dvc.yaml`) tracking immutable raw and processed datasets.
+- **Local Development & Versioned Data Layout:** Docker Compose stack (`docker-compose.yml`) providing Postgres, MLflow Tracking/Registry (`:5000`), Airflow (`:8081`), and Jupyter Lab (`:8888`). Airflow DAGs store immutable raw snapshots under `data/raw/Abadon_data_raw_vN/`, matching preprocessed tables + `lineage_manifest.json` under `data/processed/Abadon_data_preprocess_vN/`, and isolated model checkpoints/artifacts under `models/Abadon_data_preprocess_vN/`.
+- **Airflow Cross-DAG Control & MLflow Lineage:** `cart_abandon_data_pipeline` supports `raw_version` / `preprocess_suffix` UI `Param`s, updates Airflow Variables (`AUTO_TRIGGER_TRAINING`, `AVAILABLE_PREPROCESS_VERSIONS`), and gates automatic triggering of `cart_abandon_ml_training` via `ShortCircuitOperator >> TriggerDagRunOperator`. Training runs tag `raw_version`, `preprocess_version`, and `data_lineage_run_id` in MLflow.
 - **Tabular ML Training:** Colab-first notebook & CLI pipeline with chunked REES46 partitioning and checkpoint/resume (`src/training/pipeline_runner.py`).
 - **LLM Fine-tuning & Serving:** GPU rental instances (vast.ai) via `scripts/vast_entrypoint.sh`, `docker/Dockerfile.train`, and `docker/Dockerfile.serve`.
 - **Cloud Scale-Up Path:** Storage layer (`src/utils/storage.py`) and MLflow tracking URI abstract local paths vs `s3://` / `gs://` buckets for zero-code-change migration to Cloud Composer / Managed MLflow / Vertex AI or SageMaker.
