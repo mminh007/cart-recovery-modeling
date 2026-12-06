@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -74,6 +75,28 @@ def test_preprocess_resolution_ignores_empty_stubs_and_breaks_ties_by_timestamp(
     assert versions == ["Abadon_data_preprocess_v1", "Abadon_data_preprocess_v1_exp1"]
     assert resolve_preprocess_version(tmp_path, "latest")[0] == "Abadon_data_preprocess_v1_exp1"
     assert resolve_preprocess_version(tmp_path, "v1")[0] == "Abadon_data_preprocess_v1"
+
+
+def test_manifestless_newer_preprocess_dir_beats_older_manifest_dir(
+    tmp_path: Path,
+) -> None:
+    v1_dir = tmp_path / "processed" / "Abadon_data_preprocess_v1"
+    (v1_dir / "ml").mkdir(parents=True)
+    write_lineage_manifest(
+        v1_dir,
+        {"created_at": "2026-12-05T08:00:00Z", "raw_version": "Abadon_data_raw_v1"},
+    )
+    os.utime(v1_dir, (1_700_000_000.0, 1_700_000_000.0))
+
+    v1_exp = tmp_path / "processed" / "Abadon_data_preprocess_v1_exp1"
+    (v1_exp / "ml").mkdir(parents=True)
+    os.utime(v1_exp, (1_800_000_000.0, 1_800_000_000.0))
+
+    assert list_preprocess_versions(tmp_path) == [
+        "Abadon_data_preprocess_v1",
+        "Abadon_data_preprocess_v1_exp1",
+    ]
+    assert resolve_preprocess_version(tmp_path, "latest")[0] == "Abadon_data_preprocess_v1_exp1"
 
 
 def test_traversal_and_malformed_inputs_raise_value_error(tmp_path: Path) -> None:

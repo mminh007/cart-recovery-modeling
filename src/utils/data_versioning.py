@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -92,12 +93,24 @@ def list_raw_versions(data_root: str | Path) -> list[str]:
     return [name for _, name in matched]
 
 
+def _parse_manifest_timestamp(raw_ts: Any, fallback_mtime: float) -> float:
+    if isinstance(raw_ts, str) and raw_ts.strip():
+        try:
+            dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            pass
+    return fallback_mtime
+
+
 def list_preprocess_versions(data_root: str | Path) -> list[str]:
     """List valid preprocessed snapshot directories sorted by version, created_at, and mtime."""
     processed_root = Path(data_root) / "processed"
     if not processed_root.exists():
         return []
-    matched: list[tuple[int, str, float, str]] = []
+    matched: list[tuple[int, float, float, str]] = []
     for entry in processed_root.iterdir():
         if not entry.is_dir():
             continue
@@ -108,12 +121,12 @@ def list_preprocess_versions(data_root: str | Path) -> list[str]:
         if not has_content:
             continue
         manifest = read_lineage_manifest(entry)
-        created_at = str(manifest.get("created_at") or "")
         try:
             mtime = entry.stat().st_mtime
         except OSError:
             mtime = 0.0
-        matched.append((int(m.group("num")), created_at, mtime, entry.name))
+        sort_ts = _parse_manifest_timestamp(manifest.get("created_at"), mtime)
+        matched.append((int(m.group("num")), sort_ts, mtime, entry.name))
     matched.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
     return [item[3] for item in matched]
 
