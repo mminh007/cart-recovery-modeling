@@ -12,14 +12,19 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+_DEFAULT_REPO_ROOT = Path(os.getenv("REPO_ROOT", str(Path(__file__).resolve().parents[1])))
+if str(_DEFAULT_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_DEFAULT_REPO_ROOT))
+
+
+def _get_repo_root() -> Path:
+    return Path(os.getenv("REPO_ROOT", str(_DEFAULT_REPO_ROOT)))
 
 
 def task_ensure_raw_data(**context: Any) -> dict[str, str]:
     """Ensure raw data exists; generate synthetic demo data if USE_SYNTHETIC_DEMO=true."""
-    data_root = Path(os.getenv("DATA_ROOT", str(REPO_ROOT / "data")))
+    repo_root = _get_repo_root()
+    data_root = Path(os.getenv("DATA_ROOT", str(repo_root / "data")))
     raw_dir = data_root / "raw"
     use_demo = os.getenv("USE_SYNTHETIC_DEMO", "false").lower() == "true"
 
@@ -44,7 +49,8 @@ def task_validate_raw_data(**context: Any) -> dict[str, Any]:
 
     from src.data_prep.quality_filter import validate_raw_directory
 
-    data_root = Path(os.getenv("DATA_ROOT", str(REPO_ROOT / "data")))
+    repo_root = _get_repo_root()
+    data_root = Path(os.getenv("DATA_ROOT", str(repo_root / "data")))
     report = validate_raw_directory(data_root / "raw")
     report_path = data_root / "processed" / "quality_report.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -59,24 +65,60 @@ def task_run_feature_engineering(**context: Any) -> dict[str, Any]:
     """Run Stage 3 leakage-free feature engineering & schema contract validation."""
     from src.data_prep.feature_engineering import run_feature_pipeline
 
-    data_root = Path(os.getenv("DATA_ROOT", str(REPO_ROOT / "data")))
+    repo_root = _get_repo_root()
+    data_root = Path(os.getenv("DATA_ROOT", str(repo_root / "data")))
     max_rows_env = os.getenv("MAX_REES46_ROWS", "").strip()
     max_rows = int(max_rows_env) if max_rows_env else None
+    use_chunked = os.getenv("USE_CHUNKED_REES46", "false").lower() == "true"
 
     return run_feature_pipeline(
         raw_dir=data_root / "raw",
         ml_output_dir=data_root / "processed" / "ml",
         llm_output_dir=data_root / "processed" / "llm",
-        schema_path=REPO_ROOT / "configs" / "feature_schema.yaml",
+        schema_path=repo_root / "configs" / "feature_schema.yaml",
         max_rees46_rows=max_rows,
+        use_chunked=use_chunked,
     )
 
 
 def task_log_dataset_lineage_mlflow(**context: Any) -> dict[str, str]:
     """Initialize MLflow experiments and record processed dataset summary."""
-    from src.utils.mlflow_config import get_tracking_uri, initialize_experiments
+    import json
 
+    from src.utils.mlflow_config import (
+        get_tracking_uri,
+        initialize_experiments,
+        log_run_to_mlflow,
+    )
+
+    repo_root = _get_repo_root()
+    data_root = Path(os.getenv("DATA_ROOT", str(repo_root / "data")))
     exps = initialize_experiments()
+
+    summary_path = data_root / "processed" / "ml" / "feature_pipeline_summary.json"
+    quality_path = data_root / "processed" / "quality_report.json"
+    metrics: dict[str, float] = {}
+    if summary_path.exists():
+        payload = json.loads(summary_path.read_text(encoding="utf-8"))
+        for table_name, table_info in payload.get("tables", {}).items():
+            safe_key = table_name.replace(".parquet", "").replace(".jsonl", "")
+            row_count = table_info.get("rows", 0) if isinstance(table_info, dict) else table_info
+            metrics[f"rows_{safe_key}"] = float(row_count)
+        if "vietnamese_catalog_items" in payload:
+            metrics["rows_vietnamese_catalog"] = float(payload["vietnamese_catalog_items"])
+
+    artifacts = [p for p in (summary_path, quality_path) if p.exists()]
+    log_run_to_mlflow(
+        experiment_key="intent_classifier",
+        run_name="dataset-lineage",
+        params={
+            "data_root": str(data_root),
+            "use_synthetic_demo": os.getenv("USE_SYNTHETIC_DEMO", "false"),
+        },
+        metrics=metrics or {"experiments_initialized": float(len(exps))},
+        artifact_paths=artifacts,
+        tags={"pipeline": "data_prep", "stage": "lineage"},
+    )
     return {"tracking_uri": get_tracking_uri(), "experiments_count": str(len(exps))}
 
 

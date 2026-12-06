@@ -62,6 +62,11 @@ class ChannelSelectorTrainer(BaseTabularTrainer):
             "verbose": -1,
         }
         params.update(self.default_hyperparameters)
+        if len(train_records) < 500:
+            params["min_child_samples"] = min(
+                int(params.get("min_child_samples", 20)),
+                max(5, len(train_records) // 10),
+            )
         if n_classes > 2:
             params["num_class"] = n_classes
         else:

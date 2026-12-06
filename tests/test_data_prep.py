@@ -425,3 +425,34 @@ def test_rees46_right_censoring_and_adaptive_churn_cutoff(tmp_path: Path) -> Non
             paths[f"{base}_eval"]
         )
         assert chunked_all == in_mem[f"{base}_train"] + in_mem[f"{base}_eval"]
+
+
+def test_synthetic_demo_data_carries_predictive_signal(tmp_path: Path) -> None:
+    from src.evaluation.ml_metrics import compute_binary_auc_roc
+
+    raw_dir = tmp_path / "raw_signal"
+    ml_out = tmp_path / "processed" / "ml"
+    llm_out = tmp_path / "processed" / "llm"
+
+    generate_synthetic_demo_data(raw_dir, seed=42, n_users=220)
+    run_feature_pipeline(
+        raw_dir=raw_dir,
+        ml_output_dir=ml_out,
+        llm_output_dir=llm_out,
+        schema_path="configs/feature_schema.yaml",
+    )
+
+    intent_rows = read_tabular_records(ml_out / "intent_train.parquet") + read_tabular_records(
+        ml_out / "intent_eval.parquet"
+    )
+    y_intent = [int(r["purchased_within_7d"]) for r in intent_rows]
+    s_intent = [float(r["session_views_count"]) for r in intent_rows]
+    assert compute_binary_auc_roc(y_intent, s_intent) >= 0.78
+
+    churn_rows = read_tabular_records(ml_out / "churn_train.parquet") + read_tabular_records(
+        ml_out / "churn_eval.parquet"
+    )
+    # More sessions -> LESS likely to churn (so -sessions_count_30d predicts churned_30d == 1)
+    y_churn = [int(r["churned_30d"]) for r in churn_rows]
+    s_churn = [-float(r["sessions_count_30d"]) for r in churn_rows]
+    assert compute_binary_auc_roc(y_churn, s_churn) >= 0.72

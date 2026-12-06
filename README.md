@@ -25,9 +25,10 @@ fine-tuning/
 │   ├── ml/                               # Hyperparameter configs for all 5 Tabular ML models
 │   └── llm/                              # SFT (QLoRA), DPO & vLLM serving configurations
 │
-├── dags/                                 # 🔄 Apache Airflow orchestration DAGs
-│   ├── cart_abandonment_data_dag.py      # Ingestion, validation & feature engineering DAG
-│   └── cart_abandonment_training_dag.py  # Model training verification & MLflow Quality Gates DAG
+├── dags/                                 # 🔄 Apache Airflow orchestration DAGs (3 decoupled pipelines)
+│   ├── cart_abandonment_data_dag.py      # DAG 1: Ingestion, validation, feature engineering & MLflow lineage
+│   ├── cart_abandonment_training_dag.py  # DAG 2: 5-model Tabular ML training & blocking Quality Gates
+│   └── cart_abandonment_llm_dag.py       # DAG 3: Independent Vietnamese LLM SFT + DPO alignment & safety gates
 │
 ├── data/                                 # 💾 Datasets (tracked by DVC, ignored by Git)
 │   ├── raw/                              # Immutable raw CSVs (REES46, Hillstrom, Criteo, Tiki)
@@ -69,9 +70,15 @@ python scripts/download_datasets.py --synthetic-demo
 python -m src.data_prep.quality_filter --data-root data/raw --report-path data/processed/quality_report.json
 
 # Step 3: Run leakage-free feature engineering & schema contract validation
-python -m src.data_prep.feature_engineering --raw-dir data/raw --output-dir data/processed/ml --schema-path configs/feature_schema.yaml
+python -m src.data_prep.feature_engineering --raw-dir data/raw --output-dir data/processed/ml --llm-output-dir data/processed/llm --schema-path configs/feature_schema.yaml
 
-# Step 4: Run automated test suite
+# Step 4: Train all 5 independent Tabular ML models (+ log runs & artifacts to MLflow)
+python scripts/train_all.py --data-dir data/processed/ml --output-dir models
+
+# Step 5: Build grounded Vietnamese LLM SFT/DPO datasets & run smoke alignment + safety gates
+python scripts/run_llm_finetune.py --stage all --mode smoke
+
+# Step 6: Run automated test suite
 python -m pytest tests/
 ```
 
@@ -87,9 +94,14 @@ python scripts/download_datasets.py --dataset all
 ```bash
 cp .env.example .env
 docker compose up -d --build
+
+# Trigger the 3 decoupled end-to-end DAGs inside Airflow:
+docker compose exec airflow airflow dags trigger cart_abandon_data_pipeline
+docker compose exec airflow airflow dags trigger cart_abandon_ml_training
+docker compose exec airflow airflow dags trigger cart_abandon_llm_finetune
 ```
 
-- **MLflow Tracking & Registry UI:** http://localhost:5000
+- **MLflow Tracking & Artifact Server UI (`--serve-artifacts`):** http://localhost:5000
 - **Apache Airflow UI:** http://localhost:8080
 - **Jupyter Lab:** http://localhost:8888 (Token: `cart-abandon`)
 

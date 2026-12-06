@@ -148,3 +148,12 @@ def test_vast_and_chunked_cli_entrypoints_subprocess(tmp_path: Path) -> None:
         )
         assert "--data-dir" in res.stdout
         assert "--output-dir" in res.stdout
+
+    llm_res = subprocess.run(
+        [sys.executable, "scripts/run_llm_finetune.py", "--help"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "--stage" in llm_res.stdout
+    assert "--mode" in llm_res.stdout

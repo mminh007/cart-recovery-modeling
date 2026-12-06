@@ -336,3 +336,82 @@ def test_timing_optimizer_covariate_transform_log1p_and_cyclic() -> None:
     infer_only = timing._transform_covariates_records(rows[:1], include_survival_targets=False)
     assert "hours_until_return" not in infer_only[0]
     assert "event_returned" not in infer_only[0]
+
+
+def test_intent_sliced_auc_helper() -> None:
+    eval_records = [
+        {"is_electronics": 1},
+        {"is_electronics": 1},
+        {"is_electronics": 0},
+        {"is_electronics": 0},
+    ]
+    eval_y = [0, 1, 0, 1]
+    preds = [0.1, 0.9, 0.2, 0.8]
+
+    sliced = IntentClassifierTrainer._compute_sliced_auc(eval_records, eval_y, preds)
+    assert sliced["auc_electronics"] == 1.0
+    assert sliced["auc_non_electronics"] == 1.0
+
+
+def test_mlflow_run_logging_and_metrics_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.utils.mlflow_config import log_run_to_mlflow
+
+    mlruns_dir = tmp_path / "mlruns"
+    monkeypatch.setenv("MLFLOW_LOCAL_DIR", str(mlruns_dir))
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://127.0.0.1:59999")  # Unreachable server -> must fallback safely
+
+    artifact_file = tmp_path / "dummy_model.txt"
+    artifact_file.write_text("weights", encoding="utf-8")
+
+    run_info = log_run_to_mlflow(
+        experiment_key="intent_classifier",
+        run_name="unit-test-run",
+        params={"n_estimators": 100},
+        metrics={"auc_roc": 0.88},
+        artifact_paths=[artifact_file],
+    )
+    assert run_info["experiment_name"] == "cart-abandon/ml/intent-classifier"
+    assert "run_id" in run_info
+    assert any((mlruns_dir / "runs").glob("intent_classifier_*.json"))
+
+    # Also verify run_training_pipeline writes latest_eval_metrics.json
+    raw_dir = tmp_path / "raw"
+    ml_dir = tmp_path / "processed" / "ml"
+    llm_dir = tmp_path / "processed" / "llm"
+    model_dir = tmp_path / "models"
+    generate_synthetic_demo_data(raw_dir, seed=9, n_users=40)
+    run_feature_pipeline(raw_dir=raw_dir, ml_output_dir=ml_dir, llm_output_dir=llm_dir)
+
+    def stub_import(model_name: str) -> type[BaseTabularTrainer]:
+        class _Stub(BaseTabularTrainer):
+            def __init__(self, schema_path: str | Path = "configs/feature_schema.yaml") -> None:
+                super().__init__(model_name, schema_path)
+
+            def fit(self, train_records: list[dict[str, Any]], eval_records: list[dict[str, Any]]) -> dict[str, float]:
+                return {"auc_roc": 0.85, "auuc": 0.05, "c_index": 0.70, "accuracy": 0.75}
+
+            def save_artifact(self, output_dir: str | Path) -> Path:
+                out = Path(output_dir)
+                out.mkdir(parents=True, exist_ok=True)
+                p = out / f"{self.model_name}.stub"
+                p.write_text("ok", encoding="utf-8")
+                return p
+
+        return _Stub
+
+    monkeypatch.setattr("src.training.pipeline_runner._import_trainer", stub_import)
+    summary = run_training_pipeline(
+        TrainingConfig(
+            data_dir=ml_dir,
+            model_output_dir=model_dir,
+            models_to_train=["intent_classifier", "churn_predictor"],
+        )
+    )
+    latest_metrics_path = ml_dir / "latest_eval_metrics.json"
+    assert latest_metrics_path.exists()
+    payload = json.loads(latest_metrics_path.read_text(encoding="utf-8"))
+    assert "intent_classifier" in payload
+    assert "churn_predictor" in payload
+    assert "mlflow" in summary["models"]["intent_classifier"]

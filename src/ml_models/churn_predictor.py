@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from src.evaluation.ml_metrics import compute_binary_auc_roc
 from src.ml_models.base import BaseTabularTrainer
 
 
@@ -26,7 +27,7 @@ class ChurnPredictorTrainer(BaseTabularTrainer):
     ) -> dict[str, float]:
         import numpy as np
         import xgboost as xgb
-        from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
+        from sklearn.metrics import average_precision_score, brier_score_loss
 
         self.validate_training_data(train_records)
         self.validate_eval_data(eval_records)
@@ -60,8 +61,14 @@ class ChurnPredictorTrainer(BaseTabularTrainer):
         )
 
         preds = self.model.predict_proba(eval_X)[:, 1]
-        auc_roc = float(roc_auc_score(eval_y, preds))
-        pr_auc = float(average_precision_score(eval_y, preds))
+        y_list = [int(v) for v in eval_y]
+        p_list = [float(v) for v in preds]
+        auc_roc = compute_binary_auc_roc(y_list, p_list)
+        pr_auc = (
+            float(average_precision_score(eval_y, preds))
+            if len(set(y_list)) >= 2
+            else float(np.mean(eval_y))
+        )
         brier = float(brier_score_loss(eval_y, preds))
 
         return {

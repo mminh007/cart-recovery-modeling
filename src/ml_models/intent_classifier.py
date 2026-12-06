@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
+from src.evaluation.ml_metrics import compute_binary_auc_roc
 from src.ml_models.base import BaseTabularTrainer
 
 
@@ -22,6 +23,29 @@ class IntentClassifierTrainer(BaseTabularTrainer):
         self.feature_cols = list(self.spec.feature_names)
         self.target_col = self.spec.target.name
 
+    @staticmethod
+    def _compute_sliced_auc(
+        eval_records: list[dict[str, Any]],
+        eval_y: Sequence[int],
+        preds: Sequence[float],
+    ) -> dict[str, float]:
+        """Compute domain-sliced ROC-AUC for electronics vs non-electronics segments."""
+        sliced: dict[str, float] = {}
+        for flag_val, metric_name in ((1, "auc_electronics"), (0, "auc_non_electronics")):
+            sub_y = [
+                int(y)
+                for r, y in zip(eval_records, eval_y)
+                if int(r.get("is_electronics", 0)) == flag_val
+            ]
+            sub_p = [
+                float(p)
+                for r, p in zip(eval_records, preds)
+                if int(r.get("is_electronics", 0)) == flag_val
+            ]
+            if len(set(sub_y)) >= 2:
+                sliced[metric_name] = compute_binary_auc_roc(sub_y, sub_p)
+        return sliced
+
     def fit(
         self,
         train_records: list[dict[str, Any]],
@@ -30,7 +54,7 @@ class IntentClassifierTrainer(BaseTabularTrainer):
     ) -> dict[str, float]:
         import lightgbm as lgb
         import numpy as np
-        from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
+        from sklearn.metrics import average_precision_score, brier_score_loss
 
         self.validate_training_data(train_records)
         self.validate_eval_data(eval_records)
@@ -51,6 +75,11 @@ class IntentClassifierTrainer(BaseTabularTrainer):
             "verbose": -1,
         }
         params.update(self.default_hyperparameters)
+        if len(train_records) < 500:
+            params["min_child_samples"] = min(
+                int(params.get("min_child_samples", 20)),
+                max(5, len(train_records) // 10),
+            )
         if params_override:
             params.update(params_override)
 
@@ -64,15 +93,23 @@ class IntentClassifierTrainer(BaseTabularTrainer):
         )
 
         preds = self.model.predict_proba(eval_X)[:, 1]
-        auc_roc = float(roc_auc_score(eval_y, preds))
-        pr_auc = float(average_precision_score(eval_y, preds))
+        y_list = [int(v) for v in eval_y]
+        p_list = [float(v) for v in preds]
+        auc_roc = compute_binary_auc_roc(y_list, p_list)
+        pr_auc = (
+            float(average_precision_score(eval_y, preds))
+            if len(set(y_list)) >= 2
+            else float(np.mean(eval_y))
+        )
         brier = float(brier_score_loss(eval_y, preds))
 
-        return {
+        metrics: dict[str, float] = {
             "auc_roc": round(auc_roc, 6),
             "pr_auc": round(pr_auc, 6),
             "brier_score": round(brier, 6),
         }
+        metrics.update(self._compute_sliced_auc(eval_records, y_list, p_list))
+        return metrics
 
     def save_artifact(self, output_dir: str | Path) -> Path:
         if self.model is None:

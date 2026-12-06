@@ -81,6 +81,11 @@ class TimingOptimizerTrainer(BaseTabularTrainer):
             self._transform_covariates_records(eval_records, include_survival_targets=True)
         )[cols_needed]
 
+        if int(train_df[self.event_col].sum()) == 0:
+            raise ValueError(
+                f"[{self.model_name}] Training split contains 0 uncensored return events."
+            )
+
         cox_params: dict[str, Any] = {
             "penalizer": float(self.default_hyperparameters.get("penalizer", 0.01)),
             "l1_ratio": float(self.default_hyperparameters.get("l1_ratio", 0.0)),

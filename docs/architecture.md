@@ -55,14 +55,14 @@ flowchart TD
         LLM["LLM Fine-tuning\nQLoRA SFT → DPO Alignment"]
     end
 
-    subgraph EVAL["4. Evaluation & Registry (src/evaluation, src/utils)"]
-        G1["ml_metrics.py\nBlocking Quality Gates"]
-        REG["mlflow_config.py / HF Hub\nVersioned Model Artifacts"]
+    subgraph EVAL["4. Evaluation & Registry (src/evaluation, src/llm_finetune, src/utils)"]
+        G1["ml_metrics.py + runner.py\nML & LLM Blocking Quality Gates"]
+        REG["mlflow_config.py (--serve-artifacts) / HF Hub\nVersioned Model & Adapter Artifacts"]
     end
 
     D1 & D2 & D3 --> P1 --> P2 & P3 --> P4
     P4 --> ORCH --> M1 & M2 & M3 & M4 & M5
-    D3 --> LLM
+    P4 --> LLM
     M1 & M2 & M3 & M4 & M5 & LLM --> G1 --> REG
 ```
 
@@ -86,32 +86,36 @@ fine-tuning/
 │   │   └── feature_engineering.py   # End-to-end feature generation (--chunked optional) & schema gate
 │   ├── ml_models/
 │   │   ├── base.py                  # BaseTabularTrainer contract + configs/ml/*.yaml hyperparameter loader
-│   │   ├── intent_classifier.py     # IntentClassifierTrainer (calibrated LightGBM + Brier score)
+│   │   ├── intent_classifier.py     # IntentClassifierTrainer (calibrated LightGBM + Brier + sliced electronics AUC)
 │   │   ├── churn_predictor.py       # ChurnPredictorTrainer (calibrated XGBoost + Brier score)
 │   │   ├── uplift_model.py          # UpliftModelTrainer (CausalML X-Learner)
 │   │   ├── timing_optimizer.py      # TimingOptimizerTrainer (Survival / CoxPH with log1p + cyclic sin/cos)
 │   │   └── channel_selector.py      # ChannelSelectorTrainer (Multiclass LightGBM)
 │   ├── training/
-│   │   ├── pipeline_runner.py       # Multi-model orchestrator with checkpoint/resume & gate check
+│   │   ├── pipeline_runner.py       # Multi-model orchestrator with checkpoint/resume, MLflow logging & metrics export
 │   │   └── checkpoint_manager.py    # Checkpoint persistence utilities (local / Google Drive)
 │   ├── evaluation/
 │   │   └── ml_metrics.py            # ROC-AUC and blocking/recommended Quality Gates
-│   ├── llm_finetune/                # QLoRA SFT & DPO fine-tuning modules (planned Sprint 3–4)
+│   ├── llm_finetune/
+│   │   ├── data_builder.py          # Grounded Vietnamese ChatML SFT & DPO dataset builder + guardrail evaluator
+│   │   └── runner.py                # Decoupled SFT (QLoRA) & DPO runner (`smoke` CPU / `qlora` GPU) + LLM safety gates
 │   ├── serving/                     # vLLM serving wrapper (planned Sprint 5)
 │   └── utils/
 │       ├── config_loader.py         # YAML config loader
 │       ├── feature_schema.py        # Pydantic schema contract validator
-│       ├── mlflow_config.py         # Unified MLflow experiment & stage configuration
+│       ├── mlflow_config.py         # Unified MLflow experiment setup & `log_run_to_mlflow` (with offline JSON fallback)
 │       ├── prompt_templates.py      # Strategy-specific Vietnamese prompt templates
 │       └── storage.py               # Storage abstraction (local / GDrive / S3 / GCS) & JSON checkpoints
 ├── dags/
-│   ├── cart_abandonment_data_dag.py      # Airflow ingestion, validation & feature engineering DAG
-│   └── cart_abandonment_training_dag.py  # Airflow training & MLflow quality gate verification DAG
+│   ├── cart_abandonment_data_dag.py      # DAG 1: Airflow ingestion, validation, feature engineering & MLflow lineage
+│   ├── cart_abandonment_training_dag.py  # DAG 2: Tabular ML 5-model training & blocking Quality Gates
+│   └── cart_abandonment_llm_dag.py       # DAG 3: Independent Vietnamese LLM SFT + DPO alignment & safety gates
 ├── scripts/
-│   ├── download_datasets.py         # Kaggle & synthetic demo dataset ingestion CLI
+│   ├── download_datasets.py         # Kaggle & signal-rich synthetic demo dataset ingestion CLI
 │   ├── preprocess_rees46.py         # Chunked REES46 preprocessing CLI
 │   ├── train_tabular.py             # Single tabular model training CLI
 │   ├── train_all.py                 # All-model training orchestrator CLI
+│   ├── run_llm_finetune.py          # Independent LLM SFT + DPO fine-tuning & guardrail gate CLI
 │   └── vast_entrypoint.sh           # GPU rental container startup entrypoint
 ├── docker/
 │   ├── Dockerfile.airflow           # Local Airflow orchestration image
@@ -135,11 +139,11 @@ Defined in `src/evaluation/ml_metrics.py` (`QUALITY_GATES`) and enforced before 
 | `timing_optimizer` | `c_index` | `>= 0.65` | Recommended |
 | `channel_selector` | `accuracy` | `>= 0.70` | Recommended |
 
-Planned LLM Fine-tuning Gates (Sprints 3–5):
-- **BERTScore:** `>= 0.85` (Blocking)
-- **Product / Price Hallucination Rate:** `0%` (Blocking)
-- **Tone Compliance:** `>= 95%`
-- **vLLM p95 Latency:** `<= 500ms` at `>= 50 req/s`
+LLM Safety & Controllability Gates (`LLM_QUALITY_GATES` in `src/llm_finetune/runner.py`):
+- **Product / Price / Unauthorized Perk Hallucination Rate:** `0%` (Blocking)
+- **Tone Compliance (No Spam/Pressure Words):** `>= 95%` (Blocking)
+- **Channel Character-Limit Compliance (`push`/`sms`/`zalo`/`email`):** `>= 95%` (Blocking)
+- **Planned Sprint 4–5 Benchmark Gates:** BERTScore `>= 0.85`, vLLM p95 Latency `<= 500ms` at `>= 50 req/s`
 
 ---
 

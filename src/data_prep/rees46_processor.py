@@ -73,7 +73,11 @@ def parse_rees46_timestamp(raw: Any) -> datetime:
         raise ValueError(f"Invalid empty REES46 timestamp: {raw!r}")
     if cleaned.endswith(" UTC"):
         cleaned = cleaned[:-4]
-    return datetime.strptime(cleaned, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    try:
+        dt = datetime.fromisoformat(cleaned)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return datetime.strptime(cleaned, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
 
 
 @dataclass
@@ -350,7 +354,7 @@ def _build_unsplit_feature_rows(
                 else:
                     prim_cart_cat = "unknown"
 
-                is_elec = 1 if (prim_cart_cat == "electronics" or "electronics" in sess.cart_categories) else 0
+                is_elec = 1 if ("electronics" in sess.cart_categories or "electronics" in sess.categories) else 0
 
                 abandon_bucket = int(abandon_ts.timestamp() // 3600)
                 if abandon_bucket not in intent_cat_refs_cache:

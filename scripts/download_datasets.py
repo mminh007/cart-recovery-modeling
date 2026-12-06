@@ -81,19 +81,29 @@ def generate_synthetic_demo_data(raw_root: Path, seed: int = 42, n_users: int = 
 
         for u_idx in range(n_users):
             user_id = 510000000 + u_idx
-            n_sessions = rng.randint(1, 5)
-            user_cursor = base_time + timedelta(
-                days=rng.randint(0, 22), hours=rng.randint(0, 23), minutes=rng.randint(0, 59)
-            )
+            is_high_intent = (u_idx % 3) == 0
+            if is_high_intent:
+                n_sessions = rng.randint(4, 6)
+                user_cursor = base_time + timedelta(
+                    days=rng.randint(0, 6), hours=rng.randint(0, 23), minutes=rng.randint(0, 59)
+                )
+            else:
+                n_sessions = rng.randint(1, 2)
+                user_cursor = base_time + timedelta(
+                    days=rng.randint(0, 11), hours=rng.randint(0, 23), minutes=rng.randint(0, 59)
+                )
+
             for s_idx in range(n_sessions):
                 session_id = f"00000000-0000-4000-8000-{user_id:09d}{s_idx:03d}"
-                cat_id, cat_code, brands = rng.choice(categories)
+                cat_id, cat_code, brands = (
+                    categories[0] if (is_high_intent and rng.random() < 0.75) else rng.choice(categories)
+                )
                 brand = rng.choice(brands)
                 product_id = rng.randint(1000000, 9999999)
-                price = round(rng.uniform(19.99, 1299.99), 2)
+                price = round(rng.uniform(180.0, 999.99) if is_high_intent else rng.uniform(19.99, 399.99), 2)
 
-                # Views in session
-                views_n = rng.randint(2, 6)
+                # Views in session (strong intent signal for high-propensity users)
+                views_n = rng.randint(6, 10) if is_high_intent else rng.randint(1, 3)
                 t = user_cursor
                 for _ in range(views_n):
                     writer.writerow([
@@ -107,10 +117,10 @@ def generate_synthetic_demo_data(raw_root: Path, seed: int = 42, n_users: int = 
                         user_id,
                         session_id,
                     ])
-                    t += timedelta(seconds=rng.randint(15, 180))
+                    t += timedelta(seconds=rng.randint(25, 180))
 
-                # 65% of sessions add to cart
-                if rng.random() < 0.65:
+                # 70% of sessions add to cart
+                if rng.random() < 0.70:
                     writer.writerow([
                         t.strftime("%Y-%m-%d %H:%M:%S UTC"),
                         "cart",
@@ -124,21 +134,8 @@ def generate_synthetic_demo_data(raw_root: Path, seed: int = 42, n_users: int = 
                     ])
                     t += timedelta(seconds=rng.randint(20, 120))
 
-                    # 15% remove item, 22% purchase immediately, ~25% return within 7 days to buy
                     roll = rng.random()
-                    if roll < 0.15:
-                        writer.writerow([
-                            t.strftime("%Y-%m-%d %H:%M:%S UTC"),
-                            "remove_from_cart",
-                            product_id,
-                            cat_id,
-                            cat_code,
-                            brand,
-                            f"{price:.2f}",
-                            user_id,
-                            session_id,
-                        ])
-                    elif roll < 0.37:
+                    if roll < 0.20:
                         writer.writerow([
                             t.strftime("%Y-%m-%d %H:%M:%S UTC"),
                             "purchase",
@@ -150,9 +147,9 @@ def generate_synthetic_demo_data(raw_root: Path, seed: int = 42, n_users: int = 
                             user_id,
                             session_id,
                         ])
-                    elif roll < 0.62:
-                        # Abandoned this session, but returns in 1-5 days and purchases!
-                        followup_time = t + timedelta(hours=rng.randint(6, 110))
+                    elif (is_high_intent and roll < 0.88) or (not is_high_intent and roll < 0.25):
+                        # Abandoned this session, returns in 1-5 days and purchases!
+                        followup_time = t + timedelta(hours=rng.randint(6, 96))
                         followup_session = f"11111111-0000-4000-8000-{user_id:09d}{s_idx:03d}"
                         writer.writerow([
                             followup_time.strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -177,7 +174,8 @@ def generate_synthetic_demo_data(raw_root: Path, seed: int = 42, n_users: int = 
                             followup_session,
                         ])
 
-                user_cursor += timedelta(days=rng.randint(2, 12), hours=rng.randint(1, 10))
+                step_days = rng.randint(4, 6) if is_high_intent else rng.randint(2, 4)
+                user_cursor += timedelta(days=step_days, hours=rng.randint(1, 8))
 
     outputs["rees46"] = rees_file
 
@@ -217,9 +215,15 @@ def generate_synthetic_demo_data(raw_root: Path, seed: int = 42, n_users: int = 
             channel = rng.choice(channels)
             segment = rng.choice(segments)
 
-            base_visit_p = 0.10 + (0.06 if segment != "No E-Mail" else 0.0) + (0.04 if recency <= 4 else 0.0)
+            treated = segment != "No E-Mail"
+            persuadable = recency <= 6 and history >= 180.0
+            base_visit_p = 0.12 + (0.18 if (treated and persuadable) else (0.04 if treated else 0.0))
             visit = 1 if rng.random() < base_visit_p else 0
-            conv_p = (0.08 + (0.05 if segment != "No E-Mail" else 0.0)) if visit else 0.0
+            conv_p = (
+                (0.45 if (treated and persuadable) else (0.14 if treated else 0.05))
+                if visit
+                else 0.0
+            )
             conversion = 1 if rng.random() < conv_p else 0
             spend = round(rng.uniform(35.0, 250.0), 2) if conversion else 0.0
 

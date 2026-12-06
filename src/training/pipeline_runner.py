@@ -18,6 +18,7 @@ from typing import Any
 
 from src.data_prep.chunked_io import PipelineStatus
 from src.evaluation.ml_metrics import check_all_quality_gates
+from src.utils.mlflow_config import log_run_to_mlflow
 
 
 @dataclass
@@ -36,6 +37,8 @@ class TrainingConfig:
         "channel_selector",
     ])
     skip_quality_gate_check: bool = False
+    enable_mlflow: bool = True
+    metrics_output_path: Path | None = None
 
 
 # Mapping from model name to (TrainerClass import path, train_file, eval_file)
@@ -131,8 +134,26 @@ def train_single_model(
         model_dir = config.model_output_dir / model_name
         artifact_path = trainer.save_artifact(model_dir)
         print(f"  Artifact saved: {artifact_path}")
-        
-        result = {
+
+        mlflow_info: dict[str, str] | None = None
+        if config.enable_mlflow:
+            run_params = {
+                **getattr(trainer, "default_hyperparameters", {}),
+                "train_rows": len(train_records),
+                "eval_rows": len(eval_records),
+                "schema_version": trainer.registry.schema_version,
+            }
+            mlflow_info = log_run_to_mlflow(
+                experiment_key=model_name,
+                run_name=f"train-{model_name}",
+                params=run_params,
+                metrics={**metrics, "elapsed_seconds": elapsed},
+                artifact_paths=[model_dir, config.schema_path],
+                tags={"pipeline": "tabular_ml", "model_name": model_name},
+            )
+            print(f"  MLflow ({mlflow_info['mode']}): run_id={mlflow_info['run_id']}")
+
+        result: dict[str, Any] = {
             "status": "completed",
             "model_name": model_name,
             "metrics": metrics,
@@ -141,6 +162,8 @@ def train_single_model(
             "eval_rows": len(eval_records),
             "elapsed_seconds": elapsed,
         }
+        if mlflow_info is not None:
+            result["mlflow"] = mlflow_info
 
         if pipeline_status:
             stage_payload = {k: v for k, v in result.items() if k != "status"}
@@ -202,6 +225,16 @@ def run_training_pipeline(config: TrainingConfig) -> dict[str, Any]:
         if result.get("status") == "completed" and "metrics" in result:
             evaluated[model_name] = result["metrics"]
     
+    metrics_file_path: Path | None = None
+    if evaluated:
+        metrics_file_path = config.metrics_output_path or (
+            Path(config.data_dir) / "latest_eval_metrics.json"
+        )
+        metrics_file_path.parent.mkdir(parents=True, exist_ok=True)
+        metrics_file_path.write_text(
+            json.dumps(evaluated, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+
     gate_results: dict[str, Any] | None = None
     if evaluated and not config.skip_quality_gate_check:
         gate_results = check_all_quality_gates(evaluated, raise_on_blocking_failure=False)
@@ -223,6 +256,7 @@ def run_training_pipeline(config: TrainingConfig) -> dict[str, Any]:
         "models": all_results,
         "quality_gates": gate_results,
         "status_file": str(status_path),
+        "metrics_file": str(metrics_file_path) if metrics_file_path else None,
     }
 
     return summary
