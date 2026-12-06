@@ -415,3 +415,69 @@ def test_mlflow_run_logging_and_metrics_export(
     assert "intent_classifier" in payload
     assert "churn_predictor" in payload
     assert "mlflow" in summary["models"]["intent_classifier"]
+
+
+def test_pipeline_runner_force_retrain_and_mlflow_lineage_tags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.training.pipeline_runner import TrainingConfig, run_training_pipeline
+    from src.utils.storage import write_tabular_records
+
+    ml_dir = tmp_path / "processed" / "Abadon_data_preprocess_v1" / "ml"
+    model_dir = tmp_path / "models" / "Abadon_data_preprocess_v1"
+    ckpt_dir = model_dir / "checkpoints"
+    mlruns_dir = tmp_path / "mlruns"
+    monkeypatch.setenv("MLFLOW_LOCAL_DIR", str(mlruns_dir))
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://127.0.0.1:59999")
+
+    write_tabular_records([{"x": 1}], ml_dir / "intent_train.parquet")
+    write_tabular_records([{"x": 1}], ml_dir / "intent_eval.parquet")
+
+    fit_calls: list[int] = []
+
+    class _CountingStubTrainer:
+        def __init__(self, schema_path: str = "configs/feature_schema.yaml") -> None:
+            self.registry = type("R", (), {"schema_version": "1.1.0"})()
+
+        def fit(self, train_records: list[dict], eval_records: list[dict]) -> dict[str, float]:
+            fit_calls.append(1)
+            return {"auc_roc": 0.88}
+
+        def save_artifact(self, out: Path) -> Path:
+            out.mkdir(parents=True, exist_ok=True)
+            p = out / "stub.bin"
+            p.write_text("ok", encoding="utf-8")
+            return p
+
+    monkeypatch.setattr("src.training.pipeline_runner._import_trainer", lambda _m: _CountingStubTrainer)
+
+    cfg = TrainingConfig(
+        data_dir=ml_dir,
+        model_output_dir=model_dir,
+        checkpoint_dir=ckpt_dir,
+        models_to_train=["intent_classifier"],
+        enable_mlflow=True,
+        raw_version="Abadon_data_raw_v1",
+        preprocess_version="Abadon_data_preprocess_v1",
+        data_lineage_run_id="lineage123",
+        force_retrain=False,
+    )
+    run_training_pipeline(cfg)
+    assert len(fit_calls) == 1
+
+    # Second run without force_retrain skips completed stage
+    run_training_pipeline(cfg)
+    assert len(fit_calls) == 1
+
+    # Third run WITH force_retrain=True resets checkpoint and retrains
+    cfg_force = TrainingConfig(**{**cfg.__dict__, "force_retrain": True})
+    summary = run_training_pipeline(cfg_force)
+    assert len(fit_calls) == 2
+    assert summary["preprocess_version"] == "Abadon_data_preprocess_v1"
+
+    run_files = list((mlruns_dir / "runs").glob("intent_classifier_*.json"))
+    saved = json.loads(run_files[0].read_text(encoding="utf-8"))
+    assert saved["run_name"] == "train-intent_classifier-Abadon_data_preprocess_v1"
+    assert saved["params"]["raw_version"] == "Abadon_data_raw_v1"
+    assert saved["params"]["preprocess_version"] == "Abadon_data_preprocess_v1"
+    assert saved["tags"]["data_lineage_run_id"] == "lineage123"

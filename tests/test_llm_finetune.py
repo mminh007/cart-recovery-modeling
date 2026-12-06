@@ -159,3 +159,60 @@ def test_run_llm_finetune_cli_smoke_mode_logs_to_mlflow(
     assert (llm_dir / "llm_eval_metrics.json").exists()
     assert any((mlruns_dir / "runs").glob("llm_sft_*.json"))
     assert any((mlruns_dir / "runs").glob("llm_dpo_*.json"))
+
+
+def test_llm_runner_logs_version_lineage_tags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.llm_finetune.runner import run_dpo_stage, run_sft_stage
+
+    raw_dir = tmp_path / "raw"
+    llm_dir = tmp_path / "processed" / "Abadon_data_preprocess_v1" / "llm"
+    model_root = tmp_path / "models" / "Abadon_data_preprocess_v1"
+    mlruns_dir = tmp_path / "mlruns"
+
+    monkeypatch.setenv("MLFLOW_LOCAL_DIR", str(mlruns_dir))
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://127.0.0.1:59999")
+
+    generate_synthetic_demo_data(raw_dir, seed=7, n_users=15)
+    catalog_jsonl = llm_dir / "vietnamese_catalog.jsonl"
+    export_catalog_jsonl(raw_dir / "tiki_shopee_catalog", catalog_jsonl)
+    build_sft_and_dpo_datasets(
+        catalog_jsonl=catalog_jsonl,
+        output_dir=llm_dir,
+        max_combinations=32,
+        seed=42,
+    )
+
+    sft_res = run_sft_stage(
+        mode="smoke",
+        enable_mlflow=True,
+        llm_data_dir=llm_dir,
+        model_root=model_root,
+        raw_version="Abadon_data_raw_v1",
+        preprocess_version="Abadon_data_preprocess_v1",
+    )
+    dpo_res = run_dpo_stage(
+        mode="smoke",
+        enable_mlflow=True,
+        llm_data_dir=llm_dir,
+        model_root=model_root,
+        raw_version="Abadon_data_raw_v1",
+        preprocess_version="Abadon_data_preprocess_v1",
+    )
+
+    sft_manifest = json.loads(Path(sft_res["manifest_path"]).read_text(encoding="utf-8"))
+    dpo_manifest = json.loads(Path(dpo_res["manifest_path"]).read_text(encoding="utf-8"))
+    assert sft_manifest["raw_version"] == "Abadon_data_raw_v1"
+    assert sft_manifest["preprocess_version"] == "Abadon_data_preprocess_v1"
+    assert dpo_manifest["raw_version"] == "Abadon_data_raw_v1"
+    assert dpo_manifest["preprocess_version"] == "Abadon_data_preprocess_v1"
+
+    sft_runs = [json.loads(p.read_text(encoding="utf-8")) for p in (mlruns_dir / "runs").glob("llm_sft_*.json")]
+    dpo_runs = [json.loads(p.read_text(encoding="utf-8")) for p in (mlruns_dir / "runs").glob("llm_dpo_*.json")]
+    assert len(sft_runs) == 1
+    assert len(dpo_runs) == 1
+    assert sft_runs[0]["params"]["preprocess_version"] == "Abadon_data_preprocess_v1"
+    assert sft_runs[0]["tags"]["raw_version"] == "Abadon_data_raw_v1"
+    assert dpo_runs[0]["params"]["preprocess_version"] == "Abadon_data_preprocess_v1"
+    assert dpo_runs[0]["tags"]["raw_version"] == "Abadon_data_raw_v1"

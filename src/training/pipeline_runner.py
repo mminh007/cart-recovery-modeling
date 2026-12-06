@@ -39,6 +39,10 @@ class TrainingConfig:
     skip_quality_gate_check: bool = False
     enable_mlflow: bool = True
     metrics_output_path: Path | None = None
+    raw_version: str | None = None
+    preprocess_version: str | None = None
+    data_lineage_run_id: str | None = None
+    force_retrain: bool = False
 
 
 # Mapping from model name to (TrainerClass import path, train_file, eval_file)
@@ -137,19 +141,34 @@ def train_single_model(
 
         mlflow_info: dict[str, str] | None = None
         if config.enable_mlflow:
+            lineage_meta = {
+                k: v
+                for k, v in {
+                    "raw_version": config.raw_version,
+                    "preprocess_version": config.preprocess_version,
+                    "data_lineage_run_id": config.data_lineage_run_id,
+                }.items()
+                if v
+            }
             run_params = {
                 **getattr(trainer, "default_hyperparameters", {}),
                 "train_rows": len(train_records),
                 "eval_rows": len(eval_records),
                 "schema_version": trainer.registry.schema_version,
+                **lineage_meta,
             }
+            run_name = (
+                f"train-{model_name}-{config.preprocess_version}"
+                if config.preprocess_version
+                else f"train-{model_name}"
+            )
             mlflow_info = log_run_to_mlflow(
                 experiment_key=model_name,
-                run_name=f"train-{model_name}",
+                run_name=run_name,
                 params=run_params,
                 metrics={**metrics, "elapsed_seconds": elapsed},
                 artifact_paths=[model_dir, config.schema_path],
-                tags={"pipeline": "tabular_ml", "model_name": model_name},
+                tags={"pipeline": "tabular_ml", "model_name": model_name, **lineage_meta},
             )
             print(f"  MLflow ({mlflow_info['mode']}): run_id={mlflow_info['run_id']}")
 
@@ -197,7 +216,11 @@ def run_training_pipeline(config: TrainingConfig) -> dict[str, Any]:
     # Initialize pipeline status (on Drive for cross-session persistence)
     status_path = (config.checkpoint_dir or config.model_output_dir) / "pipeline_status.json"
     pipeline_status = PipelineStatus(status_path)
-    
+
+    if config.force_retrain:
+        stages_to_reset = [f"train_{m}" for m in config.models_to_train] + ["quality_gates"]
+        pipeline_status.reset_stages(stages_to_reset)
+
     print(f"[Pipeline] Starting training pipeline")
     print(f"  Models to train: {config.models_to_train}")
     print(f"  Data dir: {config.data_dir}")
@@ -253,6 +276,9 @@ def run_training_pipeline(config: TrainingConfig) -> dict[str, Any]:
 
     summary = {
         "completed_at": datetime.now(timezone.utc).isoformat(),
+        "raw_version": config.raw_version,
+        "preprocess_version": config.preprocess_version,
+        "data_lineage_run_id": config.data_lineage_run_id,
         "models": all_results,
         "quality_gates": gate_results,
         "status_file": str(status_path),

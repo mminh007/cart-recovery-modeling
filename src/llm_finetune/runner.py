@@ -72,6 +72,8 @@ def run_sft_stage(
     enable_mlflow: bool = True,
     llm_data_dir: str | Path | None = None,
     model_root: str | Path | None = None,
+    raw_version: str | None = None,
+    preprocess_version: str | None = None,
 ) -> dict[str, Any]:
     """Execute QLoRA SFT stage (or CPU smoke validation) and log run to MLflow."""
     cfg = load_yaml_config(sft_config_path)
@@ -168,6 +170,14 @@ def run_sft_stage(
         trainer.train()
         trainer.save_model(str(out_dir))
 
+    lineage_meta = {
+        k: v
+        for k, v in {
+            "raw_version": raw_version,
+            "preprocess_version": preprocess_version,
+        }.items()
+        if v
+    }
     guardrail_metrics = evaluate_sft_guardrails(eval_rows)
     manifest = {
         "stage": "sft",
@@ -177,6 +187,7 @@ def run_sft_stage(
         "eval_rows": len(eval_rows),
         "qlora": cfg.get("qlora", {}),
         "metrics": guardrail_metrics,
+        **lineage_meta,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     manifest_path = out_dir / "adapter_config_manifest.json"
@@ -184,19 +195,23 @@ def run_sft_stage(
 
     mlflow_info = None
     if enable_mlflow:
+        run_name = f"sft-{Path(base_model).name}-{mode}"
+        if preprocess_version:
+            run_name = f"{run_name}-{preprocess_version}"
         mlflow_info = log_run_to_mlflow(
             experiment_key="llm_sft",
-            run_name=f"sft-{Path(base_model).name}-{mode}",
+            run_name=run_name,
             params={
                 "base_model": base_model,
                 "mode": mode,
                 "train_rows": len(train_rows),
                 "eval_rows": len(eval_rows),
                 **cfg.get("qlora", {}),
+                **lineage_meta,
             },
             metrics=guardrail_metrics,
             artifact_paths=[manifest_path, Path(sft_config_path)],
-            tags={"pipeline": "llm_finetune", "stage": "sft", "mode": mode},
+            tags={"pipeline": "llm_finetune", "stage": "sft", "mode": mode, **lineage_meta},
         )
 
     return {
@@ -216,6 +231,8 @@ def run_dpo_stage(
     metrics_output_path: str | Path | None = None,
     llm_data_dir: str | Path | None = None,
     model_root: str | Path | None = None,
+    raw_version: str | None = None,
+    preprocess_version: str | None = None,
 ) -> dict[str, Any]:
     """Execute DPO preference alignment stage (or CPU smoke validation) and log to MLflow."""
     cfg = load_yaml_config(dpo_config_path)
@@ -310,6 +327,14 @@ def run_dpo_stage(
         rejected_metrics["hallucination_rate"] - chosen_metrics["hallucination_rate"], 6
     )
 
+    lineage_meta = {
+        k: v
+        for k, v in {
+            "raw_version": raw_version,
+            "preprocess_version": preprocess_version,
+        }.items()
+        if v
+    }
     dpo_metrics = {
         **chosen_metrics,
         "rejected_hallucination_rate": rejected_metrics["hallucination_rate"],
@@ -322,6 +347,7 @@ def run_dpo_stage(
         "dpo_rows": len(dpo_rows),
         "beta": cfg.get("beta", 0.1),
         "metrics": dpo_metrics,
+        **lineage_meta,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     manifest_path = out_dir / "dpo_adapter_manifest.json"
@@ -333,18 +359,22 @@ def run_dpo_stage(
 
     mlflow_info = None
     if enable_mlflow:
+        run_name = f"dpo-alignment-{mode}"
+        if preprocess_version:
+            run_name = f"{run_name}-{preprocess_version}"
         mlflow_info = log_run_to_mlflow(
             experiment_key="llm_dpo",
-            run_name=f"dpo-alignment-{mode}",
+            run_name=run_name,
             params={
                 "sft_adapter_path": str(sft_adapter_dir),
                 "mode": mode,
                 "beta": cfg.get("beta", 0.1),
                 "dpo_rows": len(dpo_rows),
+                **lineage_meta,
             },
             metrics=dpo_metrics,
             artifact_paths=[manifest_path, eval_out, Path(dpo_config_path)],
-            tags={"pipeline": "llm_finetune", "stage": "dpo", "mode": mode},
+            tags={"pipeline": "llm_finetune", "stage": "dpo", "mode": mode, **lineage_meta},
         )
 
     return {

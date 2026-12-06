@@ -338,6 +338,16 @@ class PipelineStatus:
     def is_stage_done(self, stage_name: str) -> bool:
         return self.stages.get(stage_name, {}).get("status") == "completed"
 
+    def reset_stages(self, stage_names: list[str]) -> None:
+        """Remove specified stage records and persist status for clean retraining."""
+        removed = False
+        for name in stage_names:
+            if name in self.stages:
+                del self.stages[name]
+                removed = True
+        if removed:
+            self._save()
+
     def _save(self) -> None:
         self.status_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = self.status_path.with_suffix(".tmp")
