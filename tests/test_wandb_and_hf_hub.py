@@ -459,3 +459,88 @@ def test_llm_runner_disables_wandb_in_smoke_mode(
     run_sft_stage(mode="smoke", enable_mlflow=True, llm_data_dir=llm_dir, model_root=model_root)
     run_dpo_stage(mode="smoke", enable_mlflow=True, llm_data_dir=llm_dir, model_root=model_root)
     assert init_calls == []
+
+
+def test_hf_publish_fail_closed_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("HF_UPLOAD_FAILED_CANDIDATES", raising=False)
+
+    # 1. File instead of directory must skip cleanly (is_dir guard)
+    not_a_dir = tmp_path / "not_a_dir.txt"
+    not_a_dir.write_text("oops", encoding="utf-8")
+    fake_api = _FakeHfApi()
+    res_file = publish_version_models_to_hf(
+        model_version_dir=not_a_dir,
+        preprocess_version="Abadon_data_preprocess_v1",
+        repo_id="tuanm/cart-abandon-models",
+        token="hf_test_token",
+        api_client=fake_api,
+    )
+    assert res_file["status"] == "skipped"
+    assert fake_api.created_repos == []
+
+    # 2. Stale gated model absent from evaluated_models must NOT upload (fail-closed)
+    ver_dir = tmp_path / "Abadon_data_preprocess_v1"
+    for m_name in ("intent_classifier", "churn_predictor"):
+        m_dir = ver_dir / m_name
+        m_dir.mkdir(parents=True)
+        (m_dir / "model.bin").write_text("weights", encoding="utf-8")
+
+    res_uneval = publish_version_models_to_hf(
+        model_version_dir=ver_dir,
+        preprocess_version="Abadon_data_preprocess_v1",
+        evaluated_models={"intent_classifier": {"auc_roc": 0.86}},
+        repo_id="tuanm/cart-abandon-models",
+        token="hf_test_token",
+        api_client=fake_api,
+    )
+    assert res_uneval["status"] == "uploaded"
+    assert res_uneval["uploaded_models"] == ["intent_classifier"]
+    assert res_uneval["skipped_failed_gate_models"] == []
+    assert res_uneval["skipped_unevaluated_models"] == ["churn_predictor"]
+    uploaded_subpaths = {u["path_in_repo"] for u in fake_api.uploaded_folders}
+    assert "Abadon_data_preprocess_v1/churn_predictor" not in uploaded_subpaths
+
+    # 3. Corrupt LLM manifest must warn and fail closed (skip upload)
+    corrupt_ver_dir = tmp_path / "Abadon_data_preprocess_v2"
+    sft_dir = corrupt_ver_dir / "qwen_sft_adapter"
+    sft_dir.mkdir(parents=True)
+    (sft_dir / "adapter_config_manifest.json").write_text("{bad json", encoding="utf-8")
+    fake_api_corrupt = _FakeHfApi()
+    with caplog.at_level("WARNING"):
+        res_corrupt = publish_version_models_to_hf(
+            model_version_dir=corrupt_ver_dir,
+            preprocess_version="Abadon_data_preprocess_v2",
+            repo_id="tuanm/cart-abandon-models",
+            token="hf_test_token",
+            api_client=fake_api_corrupt,
+        )
+    assert res_corrupt["status"] == "skipped_smoke_mode"
+    assert res_corrupt["skipped_smoke_models"] == ["qwen_sft_adapter"]
+    assert fake_api_corrupt.created_repos == []
+    assert fake_api_corrupt.uploaded_folders == []
+    assert any("could not be parsed as JSON" in r.message for r in caplog.records)
+
+    # 4. Zero passing models (and failed upload disabled) must skip create_repo & remote card upload
+    fail_only_dir = tmp_path / "Abadon_data_preprocess_v3"
+    c_dir = fail_only_dir / "churn_predictor"
+    c_dir.mkdir(parents=True)
+    (c_dir / "model.bin").write_text("weights", encoding="utf-8")
+    fake_api_noop = _FakeHfApi()
+    res_none = publish_version_models_to_hf(
+        model_version_dir=fail_only_dir,
+        preprocess_version="Abadon_data_preprocess_v3",
+        evaluated_models={"churn_predictor": {"auc_roc": 0.50}},
+        repo_id="tuanm/cart-abandon-models",
+        token="hf_test_token",
+        api_client=fake_api_noop,
+    )
+    assert res_none["status"] == "no_passing_models"
+    assert res_none["uploaded_models"] == []
+    assert res_none["skipped_failed_gate_models"] == ["churn_predictor"]
+    assert fake_api_noop.created_repos == []
+    assert fake_api_noop.uploaded_folders == []
+    assert fake_api_noop.uploaded_files == []
+    assert not (fail_only_dir / "model_card_summary.md").exists()
+

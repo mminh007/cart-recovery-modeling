@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from src.evaluation.ml_metrics import QUALITY_GATES
+
+logger = logging.getLogger(__name__)
 
 try:
     from huggingface_hub import HfApi  # type: ignore[import-not-found]
@@ -47,9 +50,22 @@ def _has_smoke_manifest(model_dir: Path) -> bool:
             continue
         try:
             payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if isinstance(payload, dict) and str(payload.get("mode", "")).strip().lower() == "smoke":
+        except Exception as exc:
+            logger.warning(
+                "Skipping %s because manifest %s could not be parsed as JSON: %s",
+                model_dir.name,
+                manifest_path,
+                exc,
+            )
+            return True
+        if not isinstance(payload, dict):
+            logger.warning(
+                "Skipping %s because manifest %s is not a JSON object",
+                model_dir.name,
+                manifest_path,
+            )
+            return True
+        if str(payload.get("mode", "")).strip().lower() == "smoke":
             return True
     return False
 
@@ -58,8 +74,10 @@ def _model_passes_gate(
     model_name: str,
     evaluated_models: dict[str, dict[str, Any]] | None,
 ) -> bool:
-    if not evaluated_models or model_name not in QUALITY_GATES or model_name not in evaluated_models:
+    if evaluated_models is None or model_name not in QUALITY_GATES:
         return True
+    if model_name not in evaluated_models:
+        return False
     metric_key, threshold, _is_blocking = QUALITY_GATES[model_name]
     actual = float(evaluated_models[model_name].get(metric_key, 0.0))
     return actual >= threshold
@@ -69,6 +87,7 @@ def _build_model_card_summary(
     preprocess_version: str,
     uploaded_models: list[str],
     skipped_failed_gate_models: list[str],
+    skipped_unevaluated_models: list[str],
     skipped_smoke_models: list[str],
     evaluated_models: dict[str, dict[str, Any]] | None,
     lineage_manifest: dict[str, Any] | None,
@@ -80,6 +99,10 @@ def _build_model_card_summary(
         f"- **Uploaded (gate-passing) models:** {', '.join(uploaded_models) or 'none'}",
         f"- **Skipped (failed quality gate):** {', '.join(skipped_failed_gate_models) or 'none'}",
     ]
+    if skipped_unevaluated_models:
+        lines.append(
+            f"- **Skipped (unevaluated, missing metrics):** {', '.join(skipped_unevaluated_models)}"
+        )
     if skipped_smoke_models:
         lines.append(f"- **Skipped (smoke-mode stubs):** {', '.join(skipped_smoke_models)}")
     if lineage_manifest:
@@ -144,13 +167,14 @@ def publish_version_models_to_hf(
         }
 
     version_dir = Path(model_version_dir)
-    if not version_dir.exists():
+    if not version_dir.is_dir():
         return {
             "status": "skipped",
             "reason": f"model_version_dir_not_found: {version_dir}",
             "preprocess_version": preprocess_version,
             "uploaded_models": [],
             "skipped_failed_gate_models": [],
+            "skipped_unevaluated_models": [],
         }
 
     candidate_dirs = sorted(
@@ -161,25 +185,49 @@ def publish_version_models_to_hf(
 
     passing_dirs: list[Path] = []
     failed_dirs: list[Path] = []
+    skipped_unevaluated_models: list[str] = []
     skipped_smoke_models: list[str] = []
 
     for model_dir in candidate_dirs:
         if _has_smoke_manifest(model_dir):
             skipped_smoke_models.append(model_dir.name)
             continue
+        if (
+            evaluated_models is not None
+            and model_dir.name in QUALITY_GATES
+            and model_dir.name not in evaluated_models
+        ):
+            skipped_unevaluated_models.append(model_dir.name)
+            continue
         if _model_passes_gate(model_dir.name, evaluated_models):
             passing_dirs.append(model_dir)
         else:
             failed_dirs.append(model_dir)
 
-    if not passing_dirs and not failed_dirs and skipped_smoke_models:
+    if not passing_dirs and not failed_dirs and not skipped_unevaluated_models and skipped_smoke_models:
         return {
             "status": "skipped_smoke_mode",
             "reason": "smoke_manifest_detected",
             "preprocess_version": preprocess_version,
             "uploaded_models": [],
             "skipped_failed_gate_models": [],
+            "skipped_unevaluated_models": [],
             "skipped_smoke_models": skipped_smoke_models,
+        }
+
+    upload_failed = _parse_bool_env("HF_UPLOAD_FAILED_CANDIDATES", False)
+    skipped_failed_gate_models = [d.name for d in failed_dirs]
+    if not passing_dirs and not (upload_failed and failed_dirs):
+        return {
+            "status": "no_passing_models",
+            "repo_id": resolved_repo,
+            "url": None,
+            "uploaded_models": [],
+            "skipped_failed_gate_models": skipped_failed_gate_models,
+            "skipped_unevaluated_models": skipped_unevaluated_models,
+            "skipped_smoke_models": skipped_smoke_models,
+            "failed_candidates_uploaded": [],
+            "commit_oid": None,
         }
 
     try:
@@ -190,7 +238,8 @@ def publish_version_models_to_hf(
             "reason": "huggingface_hub_not_installed",
             "preprocess_version": preprocess_version,
             "uploaded_models": [],
-            "skipped_failed_gate_models": [d.name for d in failed_dirs],
+            "skipped_failed_gate_models": skipped_failed_gate_models,
+            "skipped_unevaluated_models": skipped_unevaluated_models,
             "skipped_smoke_models": skipped_smoke_models,
         }
 
@@ -203,7 +252,6 @@ def publish_version_models_to_hf(
     )
 
     uploaded_models: list[str] = []
-    skipped_failed_gate_models = [d.name for d in failed_dirs]
     failed_candidates_uploaded: list[str] = []
     last_commit_oid: str | None = None
 
@@ -219,7 +267,6 @@ def publish_version_models_to_hf(
         if oid is not None:
             last_commit_oid = str(oid)
 
-    upload_failed = _parse_bool_env("HF_UPLOAD_FAILED_CANDIDATES", False)
     if upload_failed:
         for model_dir in failed_dirs:
             commit_info = api.upload_folder(
@@ -239,6 +286,7 @@ def publish_version_models_to_hf(
             preprocess_version=preprocess_version,
             uploaded_models=uploaded_models,
             skipped_failed_gate_models=skipped_failed_gate_models,
+            skipped_unevaluated_models=skipped_unevaluated_models,
             skipped_smoke_models=skipped_smoke_models,
             evaluated_models=evaluated_models,
             lineage_manifest=lineage_manifest,
@@ -262,6 +310,7 @@ def publish_version_models_to_hf(
         "url": repo_url,
         "uploaded_models": uploaded_models,
         "skipped_failed_gate_models": skipped_failed_gate_models,
+        "skipped_unevaluated_models": skipped_unevaluated_models,
         "skipped_smoke_models": skipped_smoke_models,
         "failed_candidates_uploaded": failed_candidates_uploaded,
         "commit_oid": last_commit_oid,
