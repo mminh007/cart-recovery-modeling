@@ -3,8 +3,8 @@ experiment_name: "cart-abandon/ml/uplift-model"
 train_data: "data/processed/ml/uplift_train.parquet"
 eval_data: "data/processed/ml/uplift_eval.parquet"
 quality_gate:
-  metric: "auuc"
-  min_threshold: 0.03
+  metric: "qini_coefficient"
+  min_threshold: 0.02
 hyperparameters:
   meta_learner: "XLearner"
   base_algo: "lightgbm"

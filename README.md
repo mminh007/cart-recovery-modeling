@@ -38,7 +38,10 @@ fine-tuning/
 ├── notebooks/                            # 📓 Exploratory Data Analysis (EDA) & Colab training notebooks
 │   ├── 01_rees46_eda.ipynb               # Deep-dive EDA on REES46 clickstream events
 │   ├── 02_hillstrom_criteo_eda.ipynb     # Uplift RCT analysis (Hillstrom/Criteo) & Tiki catalog EDA
-│   └── 03_colab_training_pipeline.ipynb  # Colab training pipeline with checkpoint/resume
+│   ├── 03_colab_training_pipeline.ipynb  # Colab training pipeline with checkpoint/resume
+│   ├── 04_rees46_churn_insight_eda.ipynb # Churn insight & adaptive window EDA on REES46
+│   ├── 05_rees46_multicat_insight_deepdive.ipynb        # Multi-category clickstream deep-dive (template)
+│   └── 05_rees46_multicat_insight_deepdive-runned.ipynb # Executed multi-category deep-dive (42.45M rows)
 │
 ├── src/                                  # 🧩 Core Python package
 │   ├── data_prep/                        # Chunked I/O, validators & leakage-free feature processors
@@ -102,8 +105,29 @@ docker compose exec airflow airflow dags trigger cart_abandon_llm_finetune
 ```
 
 - **MLflow Tracking & Artifact Server UI (`--serve-artifacts`):** http://localhost:5000
-- **Apache Airflow UI:** http://localhost:8080
+- **Apache Airflow UI:** http://localhost:8081
 - **Jupyter Lab:** http://localhost:8888 (Token: `cart-abandon`)
+
+### 4. vast.ai Full-REES46 Production Stack & Local Sync
+
+Run the native PostgreSQL + MLflow (`--serve-artifacts`) + Airflow (`LocalExecutor`) stack on a vast.ai GPU instance for full-scale REES46 (~110M rows) processing via DuckDB, live W&B dual-tracking, and gate-safe private HuggingFace Hub auto-publishing:
+
+```bash
+# On vast.ai (after uploading repo & .env; configure HF_TOKEN, WANDB_API_KEY, KAGGLE_USERNAME/KEY)
+REPO_DIR=/workspace/fine-tuning bash scripts/vast_mlops_up.sh
+
+# From Windows PowerShell: open private SSH tunnel to Airflow (:8081) & MLflow (:5000)
+ssh -p <PORT> root@<IP> -L 8081:127.0.0.1:8081 -L 5000:127.0.0.1:5000
+
+# Trigger cart_abandon_data_pipeline (rees46_engine=duckdb, auto_download_kaggle=true)
+# -> auto-triggers cart_abandon_ml_training -> logs to MLflow/W&B & publishes gate-passing models to HF Hub
+
+# Pull full Airflow & MLflow history back to Windows Docker Compose (auto-snapshots .backups/ first)
+python scripts/vast_sync.py pull --host root@<IP> --port <PORT>
+
+# On rental #2+, push prior local history up before starting the next versioned run
+python scripts/vast_sync.py push --host root@<IP> --port <PORT>
+```
 
 ---
 
