@@ -30,8 +30,9 @@ DATASET_TO_SCHEMA_MODEL: dict[str, str] = {
 }
 
 
-def _resolve_rees46_engine(rees46_engine: str, use_chunked: bool) -> str:
-    requested = (rees46_engine or os.getenv("REES46_ENGINE", "auto")).strip().lower()
+def _resolve_rees46_engine(rees46_engine: str | None, use_chunked: bool) -> str:
+    raw = rees46_engine if (rees46_engine is not None and rees46_engine.strip() != "") else os.getenv("REES46_ENGINE", "auto")
+    requested = (raw or "auto").strip().lower()
     if use_chunked or requested == "chunked":
         return "chunked"
     if requested == "auto":
@@ -54,7 +55,7 @@ def run_feature_pipeline(
     n_partitions: int = 4,
     n_workers: int = 1,
     checkpoint_dir: str | Path | None = None,
-    rees46_engine: str = "auto",
+    rees46_engine: str | None = None,
 ) -> dict[str, Any]:
     """Process all raw datasets, enforce feature_schema.yaml contract, and export Parquet tables."""
     raw_root = Path(raw_dir)
@@ -160,8 +161,8 @@ def main() -> None:
     parser.add_argument(
         "--rees46-engine",
         choices=["auto", "duckdb", "chunked", "memory"],
-        default="auto",
-        help="REES46 preprocessing engine (default: auto -> duckdb if installed else memory)",
+        default=None,
+        help="REES46 preprocessing engine (default: REES46_ENGINE env or 'auto' -> duckdb if installed else memory)",
     )
     args = parser.parse_args()
 

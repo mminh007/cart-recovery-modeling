@@ -112,7 +112,7 @@ def _validate_parquet_with_duckdb(
         if field_spec.dtype in ("int", "float"):
             checks = [
                 f"SUM(CASE WHEN \"{name}\" IS NULL THEN 1 ELSE 0 END)",
-                f"SUM(CASE WHEN isnan(CAST(\"{name}\" AS DOUBLE)) THEN 1 ELSE 0 END)",
+                f"SUM(CASE WHEN isnan(CAST(\"{name}\" AS DOUBLE)) OR isinf(CAST(\"{name}\" AS DOUBLE)) THEN 1 ELSE 0 END)",
             ]
             if field_spec.min_value is not None:
                 checks.append(
@@ -126,11 +126,11 @@ def _validate_parquet_with_duckdb(
                 )
             else:
                 checks.append("0")
-            n_null, n_nan, n_below, n_above = con.execute(
+            n_null, n_nonfinite, n_below, n_above = con.execute(
                 f"SELECT {', '.join(checks)} FROM read_parquet({p_sql})"
             ).fetchone()
-            if n_null or n_nan:
-                errors.append(f"Column '{name}' has {n_null} nulls and {n_nan} NaNs")
+            if n_null or n_nonfinite:
+                errors.append(f"Column '{name}' has {n_null} nulls and {n_nonfinite} NaN/Inf values")
             if n_below:
                 errors.append(f"Column '{name}' has {n_below} values below min_value={field_spec.min_value}")
             if n_above:
@@ -143,10 +143,11 @@ def _validate_parquet_with_duckdb(
         else:
             n_bad = con.execute(
                 f"SELECT SUM(CASE WHEN \"{dcol}\" IS NULL OR isnan(CAST(\"{dcol}\" AS DOUBLE)) "
-                f"OR \"{dcol}\" < 0.0 THEN 1 ELSE 0 END) FROM read_parquet({p_sql})"
+                f"OR isinf(CAST(\"{dcol}\" AS DOUBLE)) OR \"{dcol}\" < 0.0 THEN 1 ELSE 0 END) "
+                f"FROM read_parquet({p_sql})"
             ).fetchone()[0]
             if n_bad:
-                errors.append(f"Duration column '{dcol}' has {n_bad} invalid/negative values")
+                errors.append(f"Duration column '{dcol}' has {n_bad} invalid/non-finite/negative values")
 
     if errors:
         raise ValueError(f"Schema validation failed for '{table_name}' ({model_key}): {errors[:10]}")
@@ -347,7 +348,7 @@ def process_rees46_duckdb(
                             THEN NULL
                         ELSE COALESCE(
                             TRY_CAST(TRIM(product_id) AS BIGINT),
-                            CAST(TRY_CAST(TRIM(product_id) AS DOUBLE) AS BIGINT)
+                            TRY_CAST(TRY_CAST(TRIM(product_id) AS DOUBLE) AS BIGINT)
                         )
                     END AS product_id,
                     CASE
@@ -376,7 +377,7 @@ def process_rees46_duckdb(
                             THEN NULL
                         ELSE COALESCE(
                             TRY_CAST(TRIM(user_id) AS BIGINT),
-                            CAST(TRY_CAST(TRIM(user_id) AS DOUBLE) AS BIGINT)
+                            TRY_CAST(TRY_CAST(TRIM(user_id) AS DOUBLE) AS BIGINT)
                         )
                     END AS user_id,
                     CASE

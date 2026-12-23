@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import csv
+import math
 from pathlib import Path
 from unittest.mock import patch
 
 import duckdb
+import pytest
 
 from scripts.download_datasets import generate_synthetic_demo_data
 from src.data_prep.feature_engineering import run_feature_pipeline
@@ -139,16 +141,29 @@ def test_duckdb_handles_null_sessions_zero_prices_and_matches_reference(tmp_path
         "timing_train": "timing_optimizer",
         "timing_eval": "timing_optimizer",
     }
+    all_intent_records: list[dict[str, object]] = []
     for table_name, model_key in model_map.items():
         assert table_name in paths
         records = _read_parquet_records(paths[table_name])
         assert len(records) == len(ref_splits[table_name])
         errors = registry.get(model_key).validate_records(records, require_target=True)
         assert errors == []
+        # Verify zero NaN/Inf across all float values
+        for row in records:
+            for val in row.values():
+                if isinstance(val, float):
+                    assert math.isfinite(val)
         # Target positive counts must match leakage-free reference processor
         target_col = registry.get(model_key).target.name
         ref_pos = sum(int(r[target_col]) for r in ref_splits[table_name])
         assert sum(int(r[target_col]) for r in records) == ref_pos
+        if table_name.startswith("intent_"):
+            all_intent_records.extend(records)
+
+    anon_rows = [r for r in all_intent_records if r["user_session"] == "anon-510000001"]
+    assert len(anon_rows) == 1
+    assert anon_rows[0]["cart_price_vs_cat_median"] == 0.0
+    assert math.isfinite(float(anon_rows[0]["cart_price_vs_cat_median"]))
 
 
 def test_run_feature_pipeline_uses_duckdb_engine(tmp_path: Path) -> None:
@@ -161,4 +176,45 @@ def test_run_feature_pipeline_uses_duckdb_engine(tmp_path: Path) -> None:
         rees46_engine="duckdb",
     )
     assert summary["rees46_engine"] == "duckdb"
+    assert summary["tables"]["intent_train"]["rows"] > 0
+
+
+def test_duckdb_drops_malformed_overflow_ids_safely(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    generate_synthetic_demo_data(raw_dir, seed=42, n_users=40)
+    rees_csv = next((raw_dir / "rees46").glob("*.csv"))
+    with rees_csv.open("a", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["2019-10-03 10:03:00 UTC", "view", "1e30", 1, "", "", "10.00", "inf", "bad-uid"])
+        w.writerow(["2019-10-03 10:04:00 UTC", "view", "1e30", 1, "", "", "10.00", "-inf", "bad-uid2"])
+        w.writerow(["2019-10-03 10:05:00 UTC", "cart", "1e30", 1, "", "", "15.00", 510000001, "bad-pid"])
+
+    paths = process_rees46_duckdb(
+        rees46_dir=raw_dir / "rees46",
+        output_dir=tmp_path / "duckdb_out",
+        schema_path="configs/feature_schema.yaml",
+        memory_limit="1GB",
+        threads=2,
+    )
+    intent_rows = _read_parquet_records(paths["intent_train"]) + _read_parquet_records(
+        paths["intent_eval"]
+    )
+    sessions = {r["user_session"] for r in intent_rows}
+    assert "bad-uid" not in sessions
+    assert "bad-uid2" not in sessions
+    assert "bad-pid" in sessions
+
+
+def test_run_feature_pipeline_respects_rees46_engine_env_var(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("REES46_ENGINE", "memory")
+    raw_dir = tmp_path / "raw"
+    generate_synthetic_demo_data(raw_dir, seed=11, n_users=40)
+    summary = run_feature_pipeline(
+        raw_dir=raw_dir,
+        ml_output_dir=tmp_path / "ml",
+        llm_output_dir=tmp_path / "llm",
+    )
+    assert summary["rees46_engine"] == "memory"
     assert summary["tables"]["intent_train"]["rows"] > 0
