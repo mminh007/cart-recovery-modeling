@@ -158,6 +158,44 @@ def task_evaluate_llm_gates(**context: Any) -> dict[str, Any]:
     return check_llm_quality_gates(metrics, raise_on_failure=True)
 
 
+def task_publish_llm_to_hf(**context: Any) -> dict[str, Any]:
+    """Upload fine-tuned LLM adapter artifacts to HuggingFace Hub (skipped in smoke mode)."""
+    from src.utils.data_versioning import read_lineage_manifest, write_lineage_manifest
+    from src.utils.hf_hub import publish_version_models_to_hf
+
+    repo_root = _get_repo_root()
+    model_root = Path(os.getenv("MODEL_ROOT", str(repo_root / "models")))
+    ctx = _resolve_llm_context(context)
+    preprocess_version = str(ctx["preprocess_version"])
+    preprocess_dir = Path(ctx["preprocess_dir"])
+    version_model_dir = model_root / preprocess_version
+    mode = os.getenv("LLM_EXECUTION_MODE", "smoke")
+
+    manifest = read_lineage_manifest(preprocess_dir)
+    ml_metrics_file = preprocess_dir / "ml" / "latest_eval_metrics.json"
+    evaluated_models = (
+        json.loads(ml_metrics_file.read_text(encoding="utf-8"))
+        if ml_metrics_file.exists()
+        else {}
+    )
+    publish_res = publish_version_models_to_hf(
+        model_version_dir=version_model_dir,
+        preprocess_version=preprocess_version,
+        evaluated_models=evaluated_models,
+        lineage_manifest=manifest,
+        execution_mode=mode,
+    )
+    if publish_res.get("status") == "uploaded":
+        write_lineage_manifest(
+            preprocess_dir,
+            {
+                **manifest,
+                "hf_llm_publish": publish_res,
+            },
+        )
+    return publish_res
+
+
 try:
     from airflow import DAG  # type: ignore[import-not-found]
     from airflow.models.param import Param  # type: ignore[import-not-found]
@@ -203,7 +241,11 @@ try:
             task_id="evaluate_llm_gates",
             python_callable=task_evaluate_llm_gates,
         )
+        t_publish_llm_hf = PythonOperator(
+            task_id="publish_llm_to_hf",
+            python_callable=task_publish_llm_to_hf,
+        )
 
-        t_build_ds >> t_sft >> t_dpo >> t_llm_gates
+        t_build_ds >> t_sft >> t_dpo >> t_llm_gates >> t_publish_llm_hf
 except ImportError:
     dag = None

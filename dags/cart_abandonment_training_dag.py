@@ -60,13 +60,14 @@ def _resolve_training_context(context: dict[str, Any]) -> dict[str, Any]:
 def task_verify_processed_features(**context: Any) -> dict[str, Any]:
     """Sync available versions, verify 6 required Parquet tables, and read lineage manifest."""
     from src.utils.data_versioning import (
+        _normalize_preprocess_name,
         coerce_bool,
         extract_airflow_param,
         read_lineage_manifest,
         resolve_preprocess_version,
         sync_airflow_variables,
     )
-    from src.utils.storage import read_tabular_records
+    from src.utils.storage import count_tabular_records
 
     repo_root = _get_repo_root()
     data_root = Path(os.getenv("DATA_ROOT", str(repo_root / "data")))
@@ -79,8 +80,33 @@ def task_verify_processed_features(**context: Any) -> dict[str, Any]:
         extract_airflow_param(context, "force_retrain", env_key="FORCE_RETRAIN", default=False),
         default=False,
     )
+    pull_from_hf = coerce_bool(
+        extract_airflow_param(
+            context,
+            "pull_preprocessed_from_hf",
+            env_key="PULL_PREPROCESSED_FROM_HF",
+            default=False,
+        ),
+        default=False,
+    )
 
-    preprocess_version, preprocess_dir = resolve_preprocess_version(data_root, str(requested))
+    req_str = str(requested or "latest").strip() or "latest"
+    try:
+        preprocess_version, preprocess_dir = resolve_preprocess_version(data_root, req_str)
+    except FileNotFoundError:
+        if not pull_from_hf or req_str.lower() == "latest":
+            raise
+        from src.utils.hf_hub import pull_preprocessed_dataset_from_hf
+
+        normalized_version = _normalize_preprocess_name(req_str)
+        pull_preprocessed_dataset_from_hf(
+            data_root=data_root / "processed",
+            preprocess_version=normalized_version,
+        )
+        preprocess_version, preprocess_dir = resolve_preprocess_version(
+            data_root, normalized_version
+        )
+
     ml_dir = preprocess_dir / "ml"
     manifest = read_lineage_manifest(preprocess_dir)
 
@@ -99,7 +125,7 @@ def task_verify_processed_features(**context: Any) -> dict[str, Any]:
             raise FileNotFoundError(
                 f"Missing processed table {fpath}. Run 'cart_abandon_data_pipeline' for '{preprocess_version}' first."
             )
-        counts[fname] = len(read_tabular_records(fpath))
+        counts[fname] = count_tabular_records(fpath)
 
     raw_version = manifest.get("raw_version")
     data_lineage_run_id = manifest.get("data_mlflow_run_id")
@@ -175,6 +201,55 @@ def task_evaluate_quality_gates(**context: Any) -> dict[str, Any]:
     return check_all_quality_gates(metrics_payload, raise_on_blocking_failure=True)
 
 
+def task_publish_models_to_hf(**context: Any) -> dict[str, Any]:
+    """Upload quality-gate-passing model artifacts to HuggingFace Hub (safe with trigger_rule=all_done)."""
+    from src.utils.data_versioning import read_lineage_manifest, write_lineage_manifest
+    from src.utils.hf_hub import publish_version_models_to_hf
+
+    repo_root = _get_repo_root()
+    model_root = Path(os.getenv("MODEL_ROOT", str(repo_root / "models")))
+    ctx = _resolve_training_context(context)
+    preprocess_version = str(ctx["preprocess_version"])
+    preprocess_dir = Path(ctx["preprocess_dir"])
+    version_model_dir = model_root / preprocess_version
+
+    if not version_model_dir.is_dir():
+        return {
+            "status": "skipped",
+            "reason": f"model_version_dir_not_found: {version_model_dir}",
+            "preprocess_version": preprocess_version,
+            "uploaded_models": [],
+            "skipped_failed_gate_models": [],
+        }
+
+    metrics_file = preprocess_dir / "ml" / "latest_eval_metrics.json"
+    if not metrics_file.exists():
+        return {
+            "status": "skipped",
+            "reason": f"missing_eval_metrics: {metrics_file}",
+            "preprocess_version": preprocess_version,
+            "uploaded_models": [],
+            "skipped_failed_gate_models": [],
+        }
+
+    evaluated_models = json.loads(metrics_file.read_text(encoding="utf-8"))
+    manifest = read_lineage_manifest(preprocess_dir)
+    publish_res = publish_version_models_to_hf(
+        model_version_dir=version_model_dir,
+        preprocess_version=preprocess_version,
+        evaluated_models=evaluated_models,
+        lineage_manifest=manifest,
+    )
+    write_lineage_manifest(
+        preprocess_dir,
+        {
+            **manifest,
+            "hf_models_publish": publish_res,
+        },
+    )
+    return publish_res
+
+
 try:
     from airflow import DAG  # type: ignore[import-not-found]
     from airflow.models.param import Param  # type: ignore[import-not-found]
@@ -207,6 +282,12 @@ try:
                 title="Force Retrain (Ignore Checkpoints)",
                 description="Reset checkpoints for this preprocess version and retrain all 5 models from scratch.",
             ),
+            "pull_preprocessed_from_hf": Param(
+                False,
+                type="boolean",
+                title="Pull Preprocessed Dataset from HuggingFace",
+                description="Download the requested preprocess version from HF_DATASET_REPO_ID if missing locally.",
+            ),
         },
         tags=["cart-abandonment", "ml-training", "mlflow", "versioned-lineage"],
     ) as dag:
@@ -222,7 +303,12 @@ try:
             task_id="evaluate_quality_gates",
             python_callable=task_evaluate_quality_gates,
         )
+        t_publish_hf = PythonOperator(
+            task_id="publish_models_to_hf",
+            python_callable=task_publish_models_to_hf,
+            trigger_rule="all_done",
+        )
 
-        t_check_features >> t_train_models >> t_quality_gates
+        t_check_features >> t_train_models >> t_quality_gates >> t_publish_hf
 except ImportError:
     dag = None

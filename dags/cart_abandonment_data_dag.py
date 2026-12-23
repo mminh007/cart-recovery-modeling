@@ -58,9 +58,10 @@ def _resolve_data_dag_paths(context: dict[str, Any]) -> dict[str, str]:
 
 
 def task_ensure_raw_data(**context: Any) -> dict[str, Any]:
-    """Ensure versioned raw data exists; bootstrap Abadon_data_raw_v0 if USE_SYNTHETIC_DEMO=true."""
+    """Ensure versioned raw data exists; bootstrap demo or auto-download from Kaggle if enabled."""
     from src.utils.data_versioning import (
         RAW_PREFIX,
+        coerce_bool,
         derive_preprocess_version,
         extract_airflow_param,
         list_raw_versions,
@@ -70,6 +71,15 @@ def task_ensure_raw_data(**context: Any) -> dict[str, Any]:
     repo_root = _get_repo_root()
     data_root = _get_data_root(repo_root)
     use_demo = os.getenv("USE_SYNTHETIC_DEMO", "false").lower() == "true"
+    auto_download = coerce_bool(
+        extract_airflow_param(
+            context,
+            "auto_download_kaggle",
+            env_key="AUTO_DOWNLOAD_KAGGLE",
+            default=False,
+        ),
+        default=False,
+    )
 
     requested_raw = extract_airflow_param(
         context, "raw_version", env_key="RAW_VERSION", default="latest"
@@ -78,6 +88,7 @@ def task_ensure_raw_data(**context: Any) -> dict[str, Any]:
         context, "preprocess_suffix", env_key="PREPROCESS_SUFFIX", default=""
     )
     req_str = str(requested_raw or "latest").strip() or "latest"
+    downloaded = False
 
     if req_str.lower() == "latest" and not list_raw_versions(data_root):
         if use_demo:
@@ -96,10 +107,28 @@ def task_ensure_raw_data(**context: Any) -> dict[str, Any]:
                 "preprocess_version": preprocess_version,
                 "preprocess_dir": str(preprocess_dir),
             }
-        # Raises descriptive FileNotFoundError
-        resolve_raw_version(data_root, "latest")
+        if auto_download:
+            from scripts.download_datasets import download_versioned_kaggle_datasets
 
-    raw_version, raw_dir = resolve_raw_version(data_root, req_str)
+            download_versioned_kaggle_datasets(data_root, raw_version="v1")
+            req_str = "v1"
+            downloaded = True
+        else:
+            # Raises descriptive FileNotFoundError
+            resolve_raw_version(data_root, "latest")
+
+    try:
+        raw_version, raw_dir = resolve_raw_version(data_root, req_str)
+    except FileNotFoundError:
+        if not use_demo and auto_download:
+            from scripts.download_datasets import download_versioned_kaggle_datasets
+
+            download_versioned_kaggle_datasets(data_root, raw_version=req_str)
+            downloaded = True
+            raw_version, raw_dir = resolve_raw_version(data_root, req_str)
+        else:
+            raise
+
     preprocess_version = derive_preprocess_version(raw_version, str(suffix or ""))
     preprocess_dir = data_root / "processed" / preprocess_version
 
@@ -117,14 +146,21 @@ def task_ensure_raw_data(**context: Any) -> dict[str, Any]:
             "preprocess_dir": str(preprocess_dir),
         }
 
+    if not rees_has_csv and not use_demo and auto_download and not downloaded:
+        from scripts.download_datasets import download_versioned_kaggle_datasets
+
+        download_versioned_kaggle_datasets(data_root, raw_version=raw_version)
+        downloaded = True
+        rees_has_csv = (raw_dir / "rees46").exists() and any((raw_dir / "rees46").glob("*.csv"))
+
     if not rees_has_csv:
         raise FileNotFoundError(
-            f"No raw CSVs found in {raw_dir / 'rees46'}. Populate {raw_dir} "
-            "or set USE_SYNTHETIC_DEMO=true for smoke testing."
+            f"No raw CSVs found in {raw_dir / 'rees46'}. Populate {raw_dir}, "
+            "enable auto_download_kaggle=True, or set USE_SYNTHETIC_DEMO=true for smoke testing."
         )
 
     return {
-        "status": "raw_files_present",
+        "status": "kaggle_downloaded" if downloaded else "raw_files_present",
         "raw_version": raw_version,
         "raw_dir": str(raw_dir),
         "preprocess_version": preprocess_version,
@@ -158,7 +194,7 @@ def task_validate_raw_data(**context: Any) -> dict[str, Any]:
 def task_run_feature_engineering(**context: Any) -> dict[str, Any]:
     """Run Stage 3 leakage-free feature engineering into the versioned preprocess folder."""
     from src.data_prep.feature_engineering import run_feature_pipeline
-    from src.utils.data_versioning import write_lineage_manifest
+    from src.utils.data_versioning import extract_airflow_param, write_lineage_manifest
 
     repo_root = _get_repo_root()
     paths = _resolve_data_dag_paths(context)
@@ -168,6 +204,9 @@ def task_run_feature_engineering(**context: Any) -> dict[str, Any]:
     max_rows_env = os.getenv("MAX_REES46_ROWS", "").strip()
     max_rows = int(max_rows_env) if max_rows_env else None
     use_chunked = os.getenv("USE_CHUNKED_REES46", "false").lower() == "true"
+    rees46_engine = str(
+        extract_airflow_param(context, "rees46_engine", env_key="REES46_ENGINE", default="auto")
+    )
 
     summary = run_feature_pipeline(
         raw_dir=raw_dir,
@@ -176,6 +215,7 @@ def task_run_feature_engineering(**context: Any) -> dict[str, Any]:
         schema_path=repo_root / "configs" / "feature_schema.yaml",
         max_rees46_rows=max_rows,
         use_chunked=use_chunked,
+        rees46_engine=rees46_engine,
     )
 
     write_lineage_manifest(
@@ -189,6 +229,7 @@ def task_run_feature_engineering(**context: Any) -> dict[str, Any]:
             "feature_schema_version": summary.get("schema_version"),
             "created_at": summary.get("completed_at"),
             "chunked_mode": summary.get("chunked_mode", False),
+            "rees46_engine": summary.get("rees46_engine"),
             "tables": summary.get("tables", {}),
             "vietnamese_catalog_items": summary.get("vietnamese_catalog_items", 0),
         },
@@ -205,6 +246,8 @@ def task_run_feature_engineering(**context: Any) -> dict[str, Any]:
 def task_log_dataset_lineage_mlflow(**context: Any) -> dict[str, str]:
     """Record dataset version lineage in MLflow, update manifest, and sync Airflow Variables."""
     from src.utils.data_versioning import (
+        coerce_bool,
+        extract_airflow_param,
         read_lineage_manifest,
         sync_airflow_variables,
         write_lineage_manifest,
@@ -273,18 +316,45 @@ def task_log_dataset_lineage_mlflow(**context: Any) -> dict[str, str]:
     }
     write_lineage_manifest(preprocess_dir, manifest_updated)
 
+    push_to_hf = coerce_bool(
+        extract_airflow_param(
+            context,
+            "push_preprocessed_to_hf",
+            env_key="PUSH_PREPROCESSED_TO_HF",
+            default=False,
+        ),
+        default=False,
+    )
+    hf_dataset_publish_status = ""
+    if push_to_hf:
+        from src.utils.hf_hub import push_preprocessed_dataset_to_hf
+
+        hf_push_res = push_preprocessed_dataset_to_hf(
+            preprocess_dir=preprocess_dir,
+            preprocess_version=preprocess_version,
+        )
+        hf_dataset_publish_status = str(hf_push_res.get("status", ""))
+        manifest_updated = {
+            **manifest_updated,
+            "hf_dataset_publish": hf_push_res,
+        }
+        write_lineage_manifest(preprocess_dir, manifest_updated)
+
     sync_airflow_variables(
         data_root,
         init_auto_trigger_default=os.getenv("AUTO_TRIGGER_TRAINING", "true"),
     )
 
-    return {
+    result = {
         "tracking_uri": tracking_uri,
         "experiments_count": str(len(exps)),
         "raw_version": raw_version,
         "preprocess_version": preprocess_version,
         "data_mlflow_run_id": mlflow_info.get("run_id", ""),
     }
+    if push_to_hf:
+        result["hf_dataset_publish_status"] = hf_dataset_publish_status
+    return result
 
 
 def task_check_auto_trigger(**context: Any) -> bool:
@@ -343,6 +413,24 @@ try:
                 enum=["use_airflow_variable", "true", "false"],
                 title="Auto-Trigger ML Training DAG",
                 description="Follow global Airflow Variable AUTO_TRIGGER_TRAINING, or force 'true'/'false' for this run.",
+            ),
+            "rees46_engine": Param(
+                "auto",
+                enum=["auto", "duckdb", "chunked", "memory"],
+                title="REES46 Feature Engine",
+                description="Engine for REES46 preprocessing ('auto' selects DuckDB when installed).",
+            ),
+            "auto_download_kaggle": Param(
+                False,
+                type="boolean",
+                title="Auto-Download Kaggle Datasets",
+                description="Automatically download missing raw datasets via Kaggle CLI when USE_SYNTHETIC_DEMO=false.",
+            ),
+            "push_preprocessed_to_hf": Param(
+                False,
+                type="boolean",
+                title="Push Preprocessed Dataset to HuggingFace",
+                description="Upload the versioned preprocessed dataset folder to HF_DATASET_REPO_ID after lineage logging.",
             ),
         },
         tags=["cart-abandonment", "data-pipeline", "versioned-lineage"],
