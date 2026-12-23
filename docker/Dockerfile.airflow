@@ -14,4 +14,7 @@ RUN pip install --no-cache-dir \
     "lifelines>=0.28.0" \
     "mlflow>=2.10.0" \
     "dvc>=3.40.0" \
-    "kaggle>=1.6.0"
+    "kaggle>=1.6.0" \
+    "duckdb>=1.0.0" \
+    "wandb>=0.16.0" \
+    "huggingface_hub>=0.23.0"

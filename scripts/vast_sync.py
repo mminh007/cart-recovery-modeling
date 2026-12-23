@@ -7,6 +7,9 @@ Pulls and pushes:
 - ``data/processed/*/lineage_manifest.json`` (plus optional parquet & models)
 - PostgreSQL Airflow metadata dump (``.sync_tmp/airflow_pg.sql``)
 
+Note: Stop active vast.ai MLflow/Airflow services before the final pull before destroying an
+instance so SQLite and log files are quiescent when ``tar`` archives them.
+
 Safety guarantees on ``pull``:
 1. Always snapshots local state into ``.backups/local_before_pull_<timestamp>/`` first.
 2. Downloads the remote ``.tar.gz`` stream into a temporary staging file.
@@ -50,6 +53,28 @@ class VastSyncConfig:
     include_parquet: bool = False
     include_models: bool = False
     docker_restore: bool = True
+    allow_missing_pg: bool = False
+
+
+def _read_local_pg_creds(local_dir: Path) -> tuple[str, str]:
+    """Read local Postgres (user, db) from os.environ, then local_dir/.env, defaulting to airflow."""
+    env_vals: dict[str, str] = {}
+    env_path = Path(local_dir) / ".env"
+    if env_path.is_file():
+        for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            env_vals[key] = val
+
+    pg_user = (os.environ.get("POSTGRES_USER") or env_vals.get("POSTGRES_USER") or "airflow").strip() or "airflow"
+    pg_db = (os.environ.get("POSTGRES_DB") or env_vals.get("POSTGRES_DB") or "airflow").strip() or "airflow"
+    return pg_user, pg_db
 
 
 def _default_run_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
@@ -220,10 +245,11 @@ def backup_local_state(
             shutil.copy2(manifest, dst)
 
     # Best-effort PostgreSQL dump if Docker Compose Postgres service is running
+    pg_user, pg_db = _read_local_pg_creds(local_path)
     runner = run_cmd or _default_run_cmd
     try:
         dump_res = runner(
-            ["docker", "compose", "exec", "-T", "postgres", "pg_dump", "-U", "airflow", "airflow"],
+            ["docker", "compose", "exec", "-T", "postgres", "pg_dump", "-U", pg_user, pg_db],
             cwd=str(local_path),
             capture_output=True,
         )
@@ -237,30 +263,49 @@ def backup_local_state(
 
 def _build_remote_pull_command(cfg: VastSyncConfig) -> str:
     quoted_remote = shlex.quote(cfg.remote_dir)
+    if cfg.allow_missing_pg:
+        pg_dump_line = (
+            'PGPASSWORD="${POSTGRES_PASSWORD:-airflow}" '
+            "pg_dump --clean --if-exists --no-owner "
+            '-U "${POSTGRES_USER:-airflow}" -h 127.0.0.1 '
+            '"${POSTGRES_DB:-airflow}" > .sync_tmp/airflow_pg.sql '
+            '|| { echo "WARNING: pg_dump failed; continuing without Postgres dump (--allow-missing-pg)" >&2; '
+            "rm -f .sync_tmp/airflow_pg.sql; }"
+        )
+    else:
+        pg_dump_line = (
+            'PGPASSWORD="${POSTGRES_PASSWORD:-airflow}" '
+            "pg_dump --clean --if-exists --no-owner "
+            '-U "${POSTGRES_USER:-airflow}" -h 127.0.0.1 '
+            '"${POSTGRES_DB:-airflow}" > .sync_tmp/airflow_pg.sql '
+            '|| { echo "ERROR: pg_dump failed; aborting pull (use --allow-missing-pg to override)" >&2; '
+            "exit 1; }"
+        )
     lines = [
         f"cd {quoted_remote} || exit 1",
-        "if [ -f .env ]; then set -a; . ./.env; set +a; fi",
+        "if [ -f .env ]; then set -a; source <(sed 's/\\r$//' .env); set +a; fi",
         "trap 'rm -rf .sync_tmp' EXIT",
         "mkdir -p .sync_tmp",
-        (
-            'PGPASSWORD="${POSTGRES_PASSWORD:-airflow}" '
-            'pg_dump --clean --if-exists --no-owner '
-            '-U "${POSTGRES_USER:-airflow}" -h 127.0.0.1 '
-            '"${POSTGRES_DB:-airflow}" > .sync_tmp/airflow_pg.sql 2>/dev/null '
-            "|| rm -f .sync_tmp/airflow_pg.sql"
-        ),
+        pg_dump_line,
         "ITEMS=()",
         "for p in mlruns mlartifacts airflow_logs .sync_tmp/airflow_pg.sql; do",
         '  [ -e "$p" ] && ITEMS+=("$p")',
         "done",
-        "for p in data/processed/*/lineage_manifest.json; do",
+        (
+            "for p in data/processed/*/lineage_manifest.json "
+            "data/processed/Abadon_data_preprocess_*/quality_report.json "
+            "data/processed/Abadon_data_preprocess_*/ml/feature_pipeline_summary.json "
+            "data/processed/Abadon_data_preprocess_*/ml/latest_eval_metrics.json "
+            "data/processed/Abadon_data_preprocess_*/llm/llm_eval_metrics.json; do"
+        ),
         '  [ -f "$p" ] && ITEMS+=("$p")',
         "done",
     ]
     if cfg.include_parquet:
         lines.extend(
             [
-                "for p in data/processed/Abadon_data_preprocess_*/*.parquet; do",
+                "for p in data/processed/Abadon_data_preprocess_*/ml/*.parquet "
+                "data/processed/Abadon_data_preprocess_*/llm/*.jsonl; do",
                 '  [ -f "$p" ] && ITEMS+=("$p")',
                 "done",
             ]
@@ -326,69 +371,95 @@ def pull_from_vast(
         # Step 3: Validate integrity & paths and extract into the isolated staging directory.
         extracted_files = _extract_validated_tar_to_staging(archive_path, staging_dir)
 
-        # Step 4: Promote validated files into local_dir only after staging succeeds.
-        _copy_staging_into_local(staging_dir, local_dir, extracted_files)
-
-    # Step 5: Optionally restore Postgres dump and restart MLflow/Airflow containers.
-    pg_restored = False
-    docker_restarted = False
-    if cfg.docker_restore:
-        sync_tmp_dir = local_dir / ".sync_tmp"
-        sql_dump_path = sync_tmp_dir / "airflow_pg.sql"
-        psql_cmd = [
-            "docker",
-            "compose",
-            "exec",
-            "-T",
-            "postgres",
-            "psql",
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-U",
-            "airflow",
-            "-d",
-            "airflow",
-        ]
-        try:
-            if sql_dump_path.is_file():
-                if run_cmd is None:
-                    with sql_dump_path.open("rb") as sql_fh:
-                        psql_res = subprocess.run(
-                            psql_cmd,
-                            stdin=sql_fh,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            cwd=str(local_dir),
-                            check=False,
-                        )
-                else:
-                    psql_res = run_cmd(
-                        psql_cmd,
-                        input=sql_dump_path.read_bytes(),
-                        cwd=str(local_dir),
-                        capture_output=True,
-                    )
-                if psql_res.returncode != 0:
-                    raise RuntimeError(
-                        f"Postgres restore failed (exit {psql_res.returncode}): "
-                        f"{_decode_stderr(psql_res.stderr)}"
-                    )
-                pg_restored = True
-        finally:
-            if sync_tmp_dir.exists():
-                shutil.rmtree(sync_tmp_dir)
-
-        restart_res = runner(
-            ["docker", "compose", "restart", "mlflow", "airflow"],
-            cwd=str(local_dir),
-            capture_output=True,
-        )
-        if restart_res.returncode != 0:
-            raise RuntimeError(
-                f"Docker service restart failed (exit {restart_res.returncode}): "
-                f"{_decode_stderr(restart_res.stderr)}"
+        pg_restored = False
+        docker_restarted = False
+        if not cfg.docker_restore:
+            # Step 4: Promote validated files directly when Docker restore is disabled.
+            _copy_staging_into_local(staging_dir, local_dir, extracted_files)
+        else:
+            # Step 4 (safe Docker sequence): stop services -> ensure postgres up -> promote files
+            # (cleaning stale SQLite sidecars) -> restore Postgres -> clean .sync_tmp -> start services.
+            stop_res = runner(
+                ["docker", "compose", "stop", "mlflow", "airflow"],
+                cwd=str(local_dir),
+                capture_output=True,
             )
-        docker_restarted = True
+            if stop_res.returncode != 0:
+                raise RuntimeError(
+                    f"Docker service stop failed (exit {stop_res.returncode}): "
+                    f"{_decode_stderr(stop_res.stderr)}"
+                )
+
+            pg_up_res = runner(
+                ["docker", "compose", "up", "-d", "--wait", "postgres"],
+                cwd=str(local_dir),
+                capture_output=True,
+            )
+            if pg_up_res.returncode != 0:
+                raise RuntimeError(
+                    f"Docker Postgres startup failed (exit {pg_up_res.returncode}): "
+                    f"{_decode_stderr(pg_up_res.stderr)}"
+                )
+
+            _copy_staging_into_local(staging_dir, local_dir, extracted_files)
+
+            pg_user, pg_db = _read_local_pg_creds(local_dir)
+            sync_tmp_dir = local_dir / ".sync_tmp"
+            sql_dump_path = sync_tmp_dir / "airflow_pg.sql"
+            psql_cmd = [
+                "docker",
+                "compose",
+                "exec",
+                "-T",
+                "postgres",
+                "psql",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-U",
+                pg_user,
+                "-d",
+                pg_db,
+            ]
+            try:
+                if sql_dump_path.is_file():
+                    if run_cmd is None:
+                        with sql_dump_path.open("rb") as sql_fh:
+                            psql_res = subprocess.run(
+                                psql_cmd,
+                                stdin=sql_fh,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                cwd=str(local_dir),
+                                check=False,
+                            )
+                    else:
+                        psql_res = run_cmd(
+                            psql_cmd,
+                            input=sql_dump_path.read_bytes(),
+                            cwd=str(local_dir),
+                            capture_output=True,
+                        )
+                    if psql_res.returncode != 0:
+                        raise RuntimeError(
+                            f"Postgres restore failed (exit {psql_res.returncode}): "
+                            f"{_decode_stderr(psql_res.stderr)}"
+                        )
+                    pg_restored = True
+            finally:
+                if sync_tmp_dir.exists():
+                    shutil.rmtree(sync_tmp_dir)
+
+            up_res = runner(
+                ["docker", "compose", "up", "-d", "mlflow", "airflow"],
+                cwd=str(local_dir),
+                capture_output=True,
+            )
+            if up_res.returncode != 0:
+                raise RuntimeError(
+                    f"Docker service start failed (exit {up_res.returncode}): "
+                    f"{_decode_stderr(up_res.stderr)}"
+                )
+            docker_restarted = True
 
     return {
         "status": "pulled",
@@ -420,7 +491,20 @@ def _collect_push_files(
     if processed_dir.is_dir():
         files.extend(sorted(p for p in processed_dir.glob("*/lineage_manifest.json") if p.is_file()))
         if include_parquet:
-            files.extend(sorted(p for p in processed_dir.glob("*/*.parquet") if p.is_file()))
+            files.extend(
+                sorted(
+                    p
+                    for p in processed_dir.glob("Abadon_data_preprocess_*/ml/*.parquet")
+                    if p.is_file()
+                )
+            )
+            files.extend(
+                sorted(
+                    p
+                    for p in processed_dir.glob("Abadon_data_preprocess_*/llm/*.jsonl")
+                    if p.is_file()
+                )
+            )
 
     if include_models:
         models_dir = local_dir / "models"
@@ -447,6 +531,7 @@ def _write_push_bundle(
 ) -> list[str]:
     local_files = _collect_push_files(local_dir, include_parquet, include_models)
     included: list[str] = []
+    pg_user, pg_db = _read_local_pg_creds(local_dir)
     pg_dump_cmd = [
         "docker",
         "compose",
@@ -458,8 +543,8 @@ def _write_push_bundle(
         "--if-exists",
         "--no-owner",
         "-U",
-        "airflow",
-        "airflow",
+        pg_user,
+        pg_db,
     ]
 
     with tempfile.TemporaryDirectory(prefix="vast_sync_pg_") as pg_tmp:
@@ -581,6 +666,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip local Docker Postgres restore and service restarts after extraction.",
     )
+    pull_parser.add_argument(
+        "--allow-missing-pg",
+        action="store_true",
+        help="Warn and continue if remote pg_dump fails instead of aborting pull.",
+    )
 
     push_parser = subparsers.add_parser("push", help="Push local MLOps state to vast.ai.")
     push_parser.add_argument("--host", required=True, help="SSH host (e.g. root@1.2.3.4).")
@@ -619,6 +709,7 @@ def main(argv: list[str] | None = None) -> int:
         include_parquet=args.include_parquet,
         include_models=args.include_models,
         docker_restore=not getattr(args, "no_docker_restore", False),
+        allow_missing_pg=getattr(args, "allow_missing_pg", False),
     )
 
     if args.command == "pull":

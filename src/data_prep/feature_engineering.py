@@ -31,16 +31,19 @@ DATASET_TO_SCHEMA_MODEL: dict[str, str] = {
 
 
 def _resolve_rees46_engine(rees46_engine: str | None, use_chunked: bool) -> str:
-    raw = rees46_engine if (rees46_engine is not None and rees46_engine.strip() != "") else os.getenv("REES46_ENGINE", "auto")
+    explicit = rees46_engine is not None and rees46_engine.strip() != ""
+    if not explicit and use_chunked:
+        return "chunked"
+    raw = rees46_engine if explicit else os.getenv("REES46_ENGINE", "auto")
     requested = (raw or "auto").strip().lower()
-    if use_chunked or requested == "chunked":
+    if requested == "chunked":
         return "chunked"
     if requested == "auto":
         return "duckdb" if importlib.util.find_spec("duckdb") is not None else "memory"
     if requested in ("duckdb", "memory"):
         return requested
     raise ValueError(
-        f"Invalid rees46_engine {rees46_engine!r}. Expected 'auto', 'duckdb', 'chunked', or 'memory'."
+        f"Invalid rees46_engine {raw!r}. Expected 'auto', 'duckdb', 'chunked', or 'memory'."
     )
 
 

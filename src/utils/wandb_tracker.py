@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 class WandbRunContext:
@@ -69,7 +72,12 @@ class WandbRunContext:
                 raw_url = getattr(run, "url", None)
                 self.run_id = str(raw_id) if raw_id is not None else None
                 self.run_url = str(raw_url) if raw_url is not None else None
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "W&B initialization failed for run '%s'; continuing without W&B tracking: %s",
+                self.run_name,
+                exc,
+            )
             self.active = False
             self._wandb = None
             self._run = None
@@ -85,8 +93,8 @@ class WandbRunContext:
         if run is not None:
             try:
                 run.finish()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("W&B run.finish() failed for '%s': %s", self.run_name, exc)
 
     def log_metrics(self, metrics: dict[str, Any]) -> None:
         """Log finite numeric metrics to the active W&B run (no-op when inactive)."""
@@ -103,8 +111,8 @@ class WandbRunContext:
             return
         try:
             self._run.log(clean)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("W&B log_metrics failed for '%s': %s", self.run_name, exc)
 
     def get_lightgbm_callbacks(self) -> list[Any]:
         """Return LightGBM W&B callback list when active, else empty list."""
@@ -114,7 +122,8 @@ class WandbRunContext:
             from wandb.integration.lightgbm import wandb_callback  # type: ignore[import-not-found]
 
             return [wandb_callback()]
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to load W&B LightGBM callback: %s", exc)
             return []
 
     def get_xgboost_callbacks(self) -> list[Any]:
@@ -125,5 +134,6 @@ class WandbRunContext:
             from wandb.integration.xgboost import WandbCallback  # type: ignore[import-not-found]
 
             return [WandbCallback(log_model=False)]
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to load W&B XGBoost callback: %s", exc)
             return []

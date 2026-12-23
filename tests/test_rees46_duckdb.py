@@ -218,3 +218,18 @@ def test_run_feature_pipeline_respects_rees46_engine_env_var(
     )
     assert summary["rees46_engine"] == "memory"
     assert summary["tables"]["intent_train"]["rows"] > 0
+
+
+def test_resolve_rees46_engine_explicit_overrides_use_chunked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.data_prep.feature_engineering import _resolve_rees46_engine
+
+    assert _resolve_rees46_engine("duckdb", use_chunked=True) == "duckdb"
+    assert _resolve_rees46_engine("memory", use_chunked=True) == "memory"
+    assert _resolve_rees46_engine(None, use_chunked=True) == "chunked"
+    assert _resolve_rees46_engine("", use_chunked=True) == "chunked"
+
+    monkeypatch.setenv("REES46_ENGINE", "bogus_engine")
+    with pytest.raises(ValueError, match="bogus_engine"):
+        _resolve_rees46_engine(None, use_chunked=False)

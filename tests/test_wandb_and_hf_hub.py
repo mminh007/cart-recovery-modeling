@@ -544,3 +544,24 @@ def test_hf_publish_fail_closed_hardening(
     assert fake_api_noop.uploaded_files == []
     assert not (fail_only_dir / "model_card_summary.md").exists()
 
+
+def test_wandb_logs_warning_on_init_failure_without_raising(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("WANDB_MODE", "offline")
+    fake_wandb = types.ModuleType("wandb")
+
+    def _boom(**kwargs: Any) -> None:
+        raise RuntimeError("simulated wandb init failure")
+
+    fake_wandb.init = _boom  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+
+    with caplog.at_level("WARNING", logger="src.utils.wandb_tracker"):
+        with WandbRunContext(run_name="warn-test", job_type="tabular_ml") as wb:
+            assert wb.active is False
+            assert wb.run_id is None
+
+    assert any("simulated wandb init failure" in r.message for r in caplog.records)
+

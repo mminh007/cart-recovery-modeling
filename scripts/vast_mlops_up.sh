@@ -29,12 +29,12 @@ if [ ! -d "${REPO_DIR}" ]; then
 fi
 cd "${REPO_DIR}"
 
-# Load .env if present (do not fail if absent)
+# Load .env if present (do not fail if absent; strip Windows CRLF line endings)
 if [ -f "${REPO_DIR}/.env" ]; then
     echo "[Setup] Loading environment from ${REPO_DIR}/.env"
     set -a
-    # shellcheck disable=SC1091
-    source "${REPO_DIR}/.env"
+    # shellcheck disable=SC1090
+    source <(sed 's/\r$//' "${REPO_DIR}/.env")
     set +a
 fi
 
@@ -117,10 +117,12 @@ WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'db_name')\gexec
 SELECT format('GRANT ALL PRIVILEGES ON DATABASE %I TO %I', :'db_name', :'db_user')\gexec
 SQL
 
-# Install Python package extras + pinned Airflow
-echo "[Setup] Installing project extras [ml,mlops] and apache-airflow==2.8.1..."
+# Install Python package extras + pinned Airflow with matching constraints
+PY_VER="$( (python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' || python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")') 2>/dev/null )"
+CONSTRAINT_URL="https://raw.githubusercontent.com/apache/airflow/constraints-2.8.1/constraints-${PY_VER}.txt"
+echo "[Setup] Installing project extras [ml,mlops] and apache-airflow==2.8.1 (Python ${PY_VER})..."
 pip install -q -e ".[ml,mlops]"
-pip install -q "apache-airflow==2.8.1" "psycopg2-binary>=2.9.9"
+pip install -q "apache-airflow==2.8.1" "psycopg2-binary>=2.9.9" --constraint "${CONSTRAINT_URL}"
 
 is_pid_running() {
     local pid_file="$1"
@@ -148,6 +150,17 @@ else
         --artifacts-destination "${REPO_DIR}/mlartifacts" \
         > "${REPO_DIR}/logs/mlflow.log" 2>&1 &
     echo $! > "${MLFLOW_PID_FILE}"
+fi
+
+# Restore pushed PostgreSQL Airflow metadata dump (rental #2+) before migrations
+if [ -f "${REPO_DIR}/.sync_tmp/airflow_pg.sql" ]; then
+    echo "[Postgres] Restoring pushed Airflow metadata from .sync_tmp/airflow_pg.sql..."
+    PGPASSWORD="${POSTGRES_PASSWORD}" psql -v ON_ERROR_STOP=1 \
+        -h 127.0.0.1 \
+        -U "${POSTGRES_USER}" \
+        -d "${POSTGRES_DB}" \
+        -f "${REPO_DIR}/.sync_tmp/airflow_pg.sql"
+    rm -rf "${REPO_DIR}/.sync_tmp"
 fi
 
 # Migrate Airflow DB and idempotently create admin user
@@ -185,11 +198,32 @@ if is_pid_running "${WEBSERVER_PID_FILE}"; then
 else
     echo "[Airflow] Starting webserver on 127.0.0.1:${AIRFLOW_PORT}..."
     nohup airflow webserver \
-        --host 127.0.0.1 \
+        --hostname 127.0.0.1 \
         --port "${AIRFLOW_PORT}" \
         > "${REPO_DIR}/logs/airflow_webserver.log" 2>&1 &
     echo $! > "${WEBSERVER_PID_FILE}"
 fi
+
+# Verify all 3 background processes stayed alive after startup
+verify_pid_alive() {
+    local name="$1"
+    local pid_file="$2"
+    local log_file="$3"
+    if ! is_pid_running "${pid_file}"; then
+        echo "[Error] ${name} failed to stay running (PID file: ${pid_file}). Last 50 log lines:" >&2
+        if [ -f "${log_file}" ]; then
+            tail -n 50 "${log_file}" >&2
+        else
+            echo "(log file missing: ${log_file})" >&2
+        fi
+        exit 1
+    fi
+}
+
+sleep 3
+verify_pid_alive "MLflow" "${MLFLOW_PID_FILE}" "${REPO_DIR}/logs/mlflow.log"
+verify_pid_alive "Airflow scheduler" "${SCHEDULER_PID_FILE}" "${REPO_DIR}/logs/airflow_scheduler.log"
+verify_pid_alive "Airflow webserver" "${WEBSERVER_PID_FILE}" "${REPO_DIR}/logs/airflow_webserver.log"
 
 SSH_HOST_LABEL="${VAST_SSH_HOST:-root@<IP>}"
 SSH_PORT_LABEL="${VAST_SSH_PORT:-<PORT>}"

@@ -194,10 +194,21 @@ def test_vast_sync_pull_with_docker_restore_runs_psql_cleans_tmp_and_restarts(
     assert len(psql_calls) == 1
     assert psql_calls[0][1] == b"-- PostgreSQL dump\nSELECT 1;\n"
 
-    restart_calls = [c for c in recorded if "restart" in c[0]]
-    assert len(restart_calls) == 1
-    assert "mlflow" in restart_calls[0][0]
-    assert "airflow" in restart_calls[0][0]
+    docker_cmds = [c[0] for c in recorded if c[0][0] == "docker" and "pg_dump" not in c[0]]
+    stop_idx = next(i for i, cmd in enumerate(docker_cmds) if cmd[:3] == ["docker", "compose", "stop"])
+    pg_up_idx = next(
+        i
+        for i, cmd in enumerate(docker_cmds)
+        if cmd[:5] == ["docker", "compose", "up", "-d", "--wait"] and "postgres" in cmd
+    )
+    psql_idx = next(i for i, cmd in enumerate(docker_cmds) if "psql" in cmd)
+    app_up_idx = next(
+        i
+        for i, cmd in enumerate(docker_cmds)
+        if cmd[:4] == ["docker", "compose", "up", "-d"] and "mlflow" in cmd and "airflow" in cmd
+    )
+    assert stop_idx < pg_up_idx < psql_idx < app_up_idx
+    assert (tmp_path / "mlruns" / "mlflow.db").read_bytes() == b"SQLITE_V1_AND_V2"
 
 
 def test_vast_sync_pull_handles_ssh_failure_and_keeps_local_backup(tmp_path: Path) -> None:
@@ -319,8 +330,27 @@ def test_vast_mlops_up_script_binds_localhost_and_serves_artifacts() -> None:
     assert "5432" in script
     assert "REPO_DIR" in script
     assert "apache-airflow==2.8.1" in script
+    assert "constraints-2.8.1/constraints-${PY_VER}.txt" in script
+    assert "source <(sed 's/\\r$//' \"${REPO_DIR}/.env\")" in script
     assert "-L ${AIRFLOW_PORT}:127.0.0.1:${AIRFLOW_PORT}" in script
     assert "-L ${MLFLOW_PORT}:127.0.0.1:${MLFLOW_PORT}" in script
+
+    # Airflow 2.8.1 webserver requires --hostname (not --host)
+    webserver_section = script.split("airflow webserver", 1)[1].split("verify_pid_alive", 1)[0]
+    assert "--hostname 127.0.0.1" in webserver_section
+    assert "--host 127.0.0.1" not in webserver_section
+
+    # Post-start health check verifies all 3 PIDs with kill -0 and prints log tail on failure
+    assert "verify_pid_alive" in script
+    assert "kill -0" in script
+    assert "tail -n 50" in script
+
+    # Restores pushed .sync_tmp/airflow_pg.sql before airflow db migrate
+    restore_idx = script.index(".sync_tmp/airflow_pg.sql")
+    migrate_idx = script.index("airflow db migrate")
+    assert restore_idx < migrate_idx
+    assert "psql -v ON_ERROR_STOP=1" in script
+    assert 'rm -rf "${REPO_DIR}/.sync_tmp"' in script
 
 
 def test_docker_compose_and_gitignore_align_with_vast_sync() -> None:
@@ -358,8 +388,18 @@ def test_remote_pull_command_is_valid_multiline_bash() -> None:
     assert "do ;" not in cmd
     assert "\n" in cmd
     assert "cd '/workspace/my repo/fine-tuning' || exit 1" in cmd
-    assert ". ./.env" in cmd
+    assert "sed 's/\\r$//' .env" in cmd
     assert "--clean --if-exists --no-owner" in cmd
+    assert "data/processed/Abadon_data_preprocess_*/ml/*.parquet" in cmd
+    assert "data/processed/Abadon_data_preprocess_*/llm/*.jsonl" in cmd
+    for meta_glob in (
+        "data/processed/*/lineage_manifest.json",
+        "data/processed/Abadon_data_preprocess_*/quality_report.json",
+        "data/processed/Abadon_data_preprocess_*/ml/feature_pipeline_summary.json",
+        "data/processed/Abadon_data_preprocess_*/ml/latest_eval_metrics.json",
+        "data/processed/Abadon_data_preprocess_*/llm/llm_eval_metrics.json",
+    ):
+        assert meta_glob in cmd
 
 
 def test_pull_sanitizes_airflow_iso_timestamp_colons_on_ntfs(
@@ -501,3 +541,95 @@ def test_vast_mlops_up_uses_safe_psql_vars_and_pg_hba_regex() -> None:
     assert ":'db_pass'" in script
     assert ":'db_name'" in script
     assert r"grep -qE '^[[:space:]]*host[[:space:]].*127\.0\.0\.1/32'" in script
+
+
+def test_remote_pull_command_fails_on_pg_dump_error_unless_allowed() -> None:
+    strict_cfg = VastSyncConfig(host="root@1.2.3.4", port=41234, remote_dir="/workspace/fine-tuning")
+    strict_cmd = _build_remote_pull_command(strict_cfg)
+    assert "2>/dev/null" not in strict_cmd
+    assert "|| rm -f .sync_tmp/airflow_pg.sql" not in strict_cmd
+    assert "exit 1" in strict_cmd
+    assert "pg_dump failed; aborting pull" in strict_cmd
+
+    lenient_cfg = VastSyncConfig(
+        host="root@1.2.3.4",
+        port=41234,
+        remote_dir="/workspace/fine-tuning",
+        allow_missing_pg=True,
+    )
+    lenient_cmd = _build_remote_pull_command(lenient_cfg)
+    assert "WARNING: pg_dump failed" in lenient_cmd
+    assert "rm -f .sync_tmp/airflow_pg.sql" in lenient_cmd
+
+
+def test_include_parquet_includes_ml_parquet_and_llm_jsonl_on_pull_and_push(
+    tmp_path: Path,
+) -> None:
+    # Pull command must match Spec §6.7 paths
+    pull_cmd = _build_remote_pull_command(
+        VastSyncConfig(host="root@1.2.3.4", include_parquet=True)
+    )
+    assert "data/processed/Abadon_data_preprocess_*/ml/*.parquet" in pull_cmd
+    assert "data/processed/Abadon_data_preprocess_*/llm/*.jsonl" in pull_cmd
+
+    # Push bundle must include ml/intent_train.parquet and llm/vietnamese_catalog.jsonl
+    ver_dir = tmp_path / "data" / "processed" / "Abadon_data_preprocess_v1"
+    (ver_dir / "ml").mkdir(parents=True)
+    (ver_dir / "llm").mkdir(parents=True)
+    (ver_dir / "lineage_manifest.json").write_text('{"v": 1}', encoding="utf-8")
+    (ver_dir / "ml" / "intent_train.parquet").write_bytes(b"PARQUET_BYTES")
+    (ver_dir / "llm" / "vietnamese_catalog.jsonl").write_text('{"id": 1}\n', encoding="utf-8")
+    # Stray top-level parquet should not be swept when matching Spec §6.7
+    (ver_dir / "stray.parquet").write_bytes(b"IGNORE_ME")
+
+    captured: dict[str, object] = {}
+
+    def _runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if cmd[0] == "ssh":
+            captured["input"] = kwargs.get("input")
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+        return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"")
+
+    push_to_vast(
+        VastSyncConfig(host="root@1.2.3.4", local_dir=tmp_path, include_parquet=True),
+        run_cmd=_runner,
+    )
+    payload = captured["input"]
+    assert isinstance(payload, bytes)
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as tf:
+        names = set(tf.getnames())
+    assert "data/processed/Abadon_data_preprocess_v1/ml/intent_train.parquet" in names
+    assert "data/processed/Abadon_data_preprocess_v1/llm/vietnamese_catalog.jsonl" in names
+    assert "data/processed/Abadon_data_preprocess_v1/stray.parquet" not in names
+
+
+def test_vast_sync_reads_local_pg_creds_from_dotenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("POSTGRES_USER", raising=False)
+    monkeypatch.delenv("POSTGRES_DB", raising=False)
+    (tmp_path / ".env").write_text(
+        "POSTGRES_USER=custom_user\r\nPOSTGRES_DB='custom_db'\r\n",
+        encoding="utf-8",
+    )
+    recorded_cmds: list[list[str]] = []
+
+    tar_bytes = _build_fake_remote_tar_bytes()
+
+    def _runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        recorded_cmds.append(cmd)
+        if cmd[0] == "ssh":
+            return subprocess.CompletedProcess(cmd, 0, stdout=tar_bytes, stderr=b"")
+        if "pg_dump" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"-- dump", stderr=b"")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    pull_from_vast(
+        VastSyncConfig(host="root@1.2.3.4", local_dir=tmp_path, docker_restore=True),
+        run_cmd=_runner,
+    )
+    pg_dump_cmd = next(c for c in recorded_cmds if "pg_dump" in c)
+    psql_cmd = next(c for c in recorded_cmds if "psql" in c)
+    assert "custom_user" in pg_dump_cmd and "custom_db" in pg_dump_cmd
+    assert "custom_user" in psql_cmd and "custom_db" in psql_cmd

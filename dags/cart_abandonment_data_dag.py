@@ -230,6 +230,7 @@ def task_run_feature_engineering(**context: Any) -> dict[str, Any]:
             "created_at": summary.get("completed_at"),
             "chunked_mode": summary.get("chunked_mode", False),
             "rees46_engine": summary.get("rees46_engine"),
+            "use_synthetic_demo": os.getenv("USE_SYNTHETIC_DEMO", "false").lower() == "true",
             "tables": summary.get("tables", {}),
             "vietnamese_catalog_items": summary.get("vietnamese_catalog_items", 0),
         },

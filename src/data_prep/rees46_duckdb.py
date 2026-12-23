@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -307,15 +308,16 @@ def process_rees46_duckdb(
     if not csv_files:
         raise FileNotFoundError(f"No REES46 CSV files found in {folder}")
 
-    tmp_dir = out_dir / "_duckdb_tmp"
+    tmp_dir = Path(tempfile.mkdtemp(prefix="_duckdb_tmp_", dir=out_dir))
     spill_dir = tmp_dir / "spill"
     spill_dir.mkdir(parents=True, exist_ok=True)
     db_path = tmp_dir / "rees46.duckdb"
     effective_memory = memory_limit or os.getenv("DUCKDB_MEMORY_LIMIT", "8GB")
 
-    con = duckdb.connect(str(db_path))
+    con: Any = None
     output_paths: dict[str, str] = {}
     try:
+        con = duckdb.connect(str(db_path))
         con.execute("SET TimeZone = 'UTC'")
         con.execute(f"SET memory_limit = {_sql_quote(effective_memory)}")
         con.execute(f"SET temp_directory = {_sql_path(spill_dir)}")
@@ -974,7 +976,8 @@ def process_rees46_duckdb(
                     registry=registry,
                 )
     finally:
-        con.close()
+        if con is not None:
+            con.close()
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     return output_paths
