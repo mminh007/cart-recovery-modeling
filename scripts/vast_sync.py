@@ -95,13 +95,17 @@ def _validate_tar_member(member: tarfile.TarInfo) -> None:
         raise RuntimeError(f"Unsafe archive member path (tar-slip detected): {name}")
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _sanitize_member_relpath(
     rel_parts: tuple[str, ...],
     *,
     ntfs: bool | None = None,
 ) -> tuple[str, ...]:
     """Sanitize NTFS-illegal characters (e.g. colons in Airflow ISO log paths) on Windows."""
-    use_ntfs = (os.name == "nt") if ntfs is None else ntfs
+    use_ntfs = _is_windows() if ntfs is None else ntfs
     if not use_ntfs or not rel_parts or rel_parts[0] != "airflow_logs":
         return rel_parts
     sanitized = tuple(part.translate(_NTFS_ILLEGAL_TRANSLATION) for part in rel_parts)

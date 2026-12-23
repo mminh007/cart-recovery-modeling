@@ -362,7 +362,12 @@ def test_remote_pull_command_is_valid_multiline_bash() -> None:
     assert "--clean --if-exists --no-owner" in cmd
 
 
-def test_pull_sanitizes_airflow_iso_timestamp_colons_on_ntfs(tmp_path: Path) -> None:
+def test_pull_sanitizes_airflow_iso_timestamp_colons_on_ntfs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("scripts.vast_sync._is_windows", lambda: True)
+
     assert _sanitize_member_relpath(
         ("airflow_logs", "dag_id=d", "run_id=manual__2026-04-01T12:00:00+00:00", "1.log"),
         ntfs=True,
