@@ -2,25 +2,41 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Sequence
 
 QUALITY_GATES: dict[str, tuple[str, float, bool]] = {
     # model_name: (metric_name, min_threshold, is_blocking)
     "intent_classifier": ("auc_roc", 0.80, True),
     "churn_predictor": ("auc_roc", 0.70, True),
-    "uplift_model": ("auuc", 0.03, True),
+    "uplift_model": ("qini_coefficient", 0.02, True),
     "timing_optimizer": ("c_index", 0.65, False),
     "channel_selector": ("accuracy", 0.70, False),
 }
 
 
-def compute_binary_auc_roc(y_true: list[int], y_score: list[float]) -> float:
-    """Compute exact ROC-AUC via Mann-Whitney U statistic (zero external C-deps needed)."""
-    if len(y_true) != len(y_score) or not y_true:
+def compute_binary_auc_roc(
+    y_true: Sequence[int] | Any,
+    y_score: Sequence[float] | Any,
+) -> float:
+    """Compute exact ROC-AUC (vectorized via sklearn when available, Mann-Whitney U fallback)."""
+    n_true = len(y_true)
+    if n_true != len(y_score) or n_true == 0:
         raise ValueError("y_true and y_score must be non-empty and equal length")
 
+    try:
+        import numpy as np  # type: ignore[import-untyped]
+        from sklearn.metrics import roc_auc_score  # type: ignore[import-untyped]
+
+        y_arr = np.asarray(y_true, dtype=np.int64)
+        s_arr = np.asarray(y_score, dtype=np.float64)
+        if np.unique(y_arr).size < 2:
+            return 0.5
+        return round(float(roc_auc_score(y_arr, s_arr)), 6)
+    except ImportError:
+        pass
+
     n_pos = sum(1 for y in y_true if y == 1)
-    n_neg = len(y_true) - n_pos
+    n_neg = n_true - n_pos
     if n_pos == 0 or n_neg == 0:
         return 0.5
 

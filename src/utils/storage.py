@@ -161,6 +161,48 @@ def read_tabular_records(input_path: str | Path) -> list[dict[str, Any]]:
             con.close()
 
 
+def read_tabular_dataframe(
+    input_path: str | Path,
+    columns: list[str] | None = None,
+) -> Any:
+    """Read tabular data directly as a DataFrame (zero list[dict] on Parquet when pandas exists).
+
+    For ``.parquet`` files: returns ``pd.read_parquet(source, columns=columns)`` when ``pandas``
+    is installed; falls back cleanly to ``read_tabular_records(source)`` (DuckDB-backed)
+    projected to ``columns`` when ``pandas`` raises ``ImportError``.
+    For ``# FORMAT:JSONL_FALLBACK`` or ``.csv`` files: reads via ``read_tabular_records(source)``,
+    projects keys to ``columns`` if provided, and wraps in ``pd.DataFrame`` when ``pandas`` is
+    importable (otherwise returns the projected ``list[dict]``).
+    """
+    source = Path(input_path)
+    if not source.exists():
+        raise FileNotFoundError(f"Tabular file not found: {source}")
+
+    with source.open("rb") as fb:
+        head = fb.read(24)
+
+    if head.startswith(b"# FORMAT:JSONL_FALLBACK") or source.suffix.lower() == ".csv":
+        rows = read_tabular_records(source)
+        if columns is not None:
+            rows = [{c: r[c] for c in columns if c in r} for r in rows]
+        try:
+            import pandas as pd  # type: ignore[import-untyped]
+
+            return pd.DataFrame(rows)
+        except ImportError:
+            return rows
+
+    try:
+        import pandas as pd  # type: ignore[import-untyped]
+
+        return pd.read_parquet(source, columns=columns)
+    except ImportError:
+        rows = read_tabular_records(source)
+        if columns is not None:
+            rows = [{c: r[c] for c in columns if c in r} for r in rows]
+        return rows
+
+
 def count_tabular_records(input_path: str | Path) -> int:
     """Count rows in a Parquet/JSONL-fallback/CSV file without loading all rows into dicts."""
     source = Path(input_path)

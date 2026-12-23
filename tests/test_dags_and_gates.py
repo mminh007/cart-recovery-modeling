@@ -66,7 +66,7 @@ def test_quality_gates_blocking_vs_recommended() -> None:
     passing_payload = {
         "intent_classifier": {"auc_roc": 0.84},
         "churn_predictor": {"auc_roc": 0.71},
-        "uplift_model": {"auuc": 0.045},
+        "uplift_model": {"auuc": 0.045, "qini_coefficient": 0.035},
         "timing_optimizer": {"c_index": 0.60},  # Below recommended, NOT blocking
     }
     res = check_all_quality_gates(passing_payload)
@@ -94,6 +94,7 @@ def _make_stub_trainer(target_model_name: str) -> type[BaseTabularTrainer]:
             return {
                 "auc_roc": 0.85,
                 "auuc": 0.05,
+                "qini_coefficient": 0.05,
                 "c_index": 0.70,
                 "accuracy": 0.76,
             }

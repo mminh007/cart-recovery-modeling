@@ -115,14 +115,14 @@ def train_single_model(
     
     try:
         # Load data
-        from src.utils.storage import read_tabular_records
+        from src.utils.storage import read_tabular_dataframe
         info = MODEL_REGISTRY[model_name]
         train_path = config.data_dir / info["train_file"]
         eval_path = config.data_dir / info["eval_file"]
         
         print(f"  Loading {train_path}...")
-        train_records = read_tabular_records(train_path)
-        eval_records = read_tabular_records(eval_path)
+        train_records = read_tabular_dataframe(train_path)
+        eval_records = read_tabular_dataframe(eval_path)
         print(f"  Train: {len(train_records):,} rows | Eval: {len(eval_records):,} rows")
         
         # Train

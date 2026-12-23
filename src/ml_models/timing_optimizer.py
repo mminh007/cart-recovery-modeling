@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from src.ml_models.base import BaseTabularTrainer
+from src.ml_models.base import BaseTabularTrainer, TabularInput
 
 
 class TimingOptimizerTrainer(BaseTabularTrainer):
@@ -61,25 +61,65 @@ class TimingOptimizerTrainer(BaseTabularTrainer):
             transformed.append(row)
         return transformed
 
+    def _transform_covariates_dataframe(
+        self,
+        df: Any,
+        include_survival_targets: bool = True,
+    ) -> Any:
+        """Vectorized NumPy log1p stabilization and cyclic sin/cos encoding for DataFrames."""
+        import numpy as np
+        import pandas as pd  # type: ignore[import-untyped]
+
+        two_pi = 2.0 * np.pi
+        ab_hr = df["abandon_hour"].to_numpy(dtype=np.float64, copy=False)
+        pref_hr = df["preferred_active_hour"].to_numpy(dtype=np.float64, copy=False)
+        ab_dow = df["abandon_day_of_week"].to_numpy(dtype=np.float64, copy=False)
+        cart_val = df["cart_total_value"].to_numpy(dtype=np.float64, copy=False)
+        prior_sess = df["prior_sessions_count"].to_numpy(dtype=np.float64, copy=False)
+
+        data: dict[str, Any] = {
+            "log_cart_total_value": np.log1p(np.maximum(0.0, cart_val)),
+            "log_prior_sessions_count": np.log1p(np.maximum(0.0, prior_sess)),
+            "abandon_hour_sin": np.sin(two_pi * ab_hr / 24.0),
+            "abandon_hour_cos": np.cos(two_pi * ab_hr / 24.0),
+            "pref_hour_sin": np.sin(two_pi * pref_hr / 24.0),
+            "pref_hour_cos": np.cos(two_pi * pref_hr / 24.0),
+            "abandon_dow_sin": np.sin(two_pi * ab_dow / 7.0),
+            "abandon_dow_cos": np.cos(two_pi * ab_dow / 7.0),
+            "is_weekend": df["is_weekend"].to_numpy(dtype=np.float64, copy=False),
+        }
+        if include_survival_targets:
+            data[self.duration_col] = df[self.duration_col].to_numpy(dtype=np.float64, copy=False)
+            data[self.event_col] = df[self.event_col].to_numpy(dtype=np.float64, copy=False)
+        return pd.DataFrame(data)
+
     def fit(
         self,
-        train_records: list[dict[str, Any]],
-        eval_records: list[dict[str, Any]],
+        train_records: TabularInput,
+        eval_records: TabularInput,
         params_override: dict[str, Any] | None = None,
+        extra_callbacks: list[Any] | None = None,
     ) -> dict[str, float]:
         import pandas as pd
         from lifelines import CoxPHFitter
 
-        self.validate_training_data(train_records)
-        self.validate_eval_data(eval_records)
+        train_in = self.to_validated_dataframe(train_records, require_target=True)
+        eval_in = self.to_validated_dataframe(eval_records, require_target=True)
 
         cols_needed = list(self.TRANSFORMED_FEATURE_COLS) + [self.duration_col, self.event_col]
-        train_df = pd.DataFrame(
-            self._transform_covariates_records(train_records, include_survival_targets=True)
-        )[cols_needed]
-        eval_df = pd.DataFrame(
-            self._transform_covariates_records(eval_records, include_survival_targets=True)
-        )[cols_needed]
+        if hasattr(train_in, "columns"):
+            train_df = self._transform_covariates_dataframe(train_in, include_survival_targets=True)[cols_needed]
+        else:
+            train_df = pd.DataFrame(
+                self._transform_covariates_records(train_in, include_survival_targets=True)
+            )[cols_needed]
+
+        if hasattr(eval_in, "columns"):
+            eval_df = self._transform_covariates_dataframe(eval_in, include_survival_targets=True)[cols_needed]
+        else:
+            eval_df = pd.DataFrame(
+                self._transform_covariates_records(eval_in, include_survival_targets=True)
+            )[cols_needed]
 
         if int(train_df[self.event_col].sum()) == 0:
             raise ValueError(

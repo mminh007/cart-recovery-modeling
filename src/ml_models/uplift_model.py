@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Sequence
 
-from src.ml_models.base import BaseTabularTrainer
+from src.ml_models.base import BaseTabularTrainer, TabularInput
 
 
 class _ConstantProbabilityModel:
@@ -36,26 +36,37 @@ class UpliftModelTrainer(BaseTabularTrainer):
 
     def fit(
         self,
-        train_records: list[dict[str, Any]],
-        eval_records: list[dict[str, Any]],
+        train_records: TabularInput,
+        eval_records: TabularInput,
         params_override: dict[str, Any] | None = None,
+        extra_callbacks: list[Any] | None = None,
     ) -> dict[str, float]:
         import numpy as np
 
-        self.validate_training_data(train_records)
-        self.validate_eval_data(eval_records)
+        train_df = self.to_validated_dataframe(train_records, require_target=True)
+        eval_df = self.to_validated_dataframe(eval_records, require_target=True)
 
-        train_X = np.array(
-            [[r[c] for c in self.feature_cols] for r in train_records], dtype=np.float64
-        )
-        train_y = np.array([r[self.target_col] for r in train_records])
-        train_t = np.array([r[self.treatment_col] for r in train_records])
+        if hasattr(train_df, "columns"):
+            train_X = train_df[self.feature_cols].to_numpy(dtype=np.float64, copy=False)
+            train_y = train_df[self.target_col].to_numpy(dtype=np.int32, copy=False)
+            train_t = train_df[self.treatment_col].to_numpy(dtype=np.int32, copy=False)
+        else:
+            train_X = np.array(
+                [[r[c] for c in self.feature_cols] for r in train_df], dtype=np.float64
+            )
+            train_y = np.array([r[self.target_col] for r in train_df], dtype=np.int32)
+            train_t = np.array([r[self.treatment_col] for r in train_df], dtype=np.int32)
 
-        eval_X = np.array(
-            [[r[c] for c in self.feature_cols] for r in eval_records], dtype=np.float64
-        )
-        eval_y = np.array([r[self.target_col] for r in eval_records])
-        eval_t = np.array([r[self.treatment_col] for r in eval_records])
+        if hasattr(eval_df, "columns"):
+            eval_X = eval_df[self.feature_cols].to_numpy(dtype=np.float64, copy=False)
+            eval_y = eval_df[self.target_col].to_numpy(dtype=np.int32, copy=False)
+            eval_t = eval_df[self.treatment_col].to_numpy(dtype=np.int32, copy=False)
+        else:
+            eval_X = np.array(
+                [[r[c] for c in self.feature_cols] for r in eval_df], dtype=np.float64
+            )
+            eval_y = np.array([r[self.target_col] for r in eval_df], dtype=np.int32)
+            eval_t = np.array([r[self.treatment_col] for r in eval_df], dtype=np.int32)
 
         merged_cfg = dict(self.default_hyperparameters)
         if params_override:
@@ -81,8 +92,8 @@ class UpliftModelTrainer(BaseTabularTrainer):
             from sklearn.ensemble import GradientBoostingClassifier
 
             def _fit_arm(X_arm: Any, y_arm: Any) -> Any:
-                unique = set(int(v) for v in y_arm)
-                if len(unique) < 2:
+                unique = np.unique(y_arm)
+                if unique.size < 2:
                     prob = float(y_arm.mean()) if len(y_arm) > 0 else 0.0
                     return _ConstantProbabilityModel(prob)
                 clf = GradientBoostingClassifier(**gb_params)
@@ -104,8 +115,30 @@ class UpliftModelTrainer(BaseTabularTrainer):
         return {"auuc": round(auuc, 6), "qini_coefficient": round(qini, 6)}
 
     @staticmethod
-    def _compute_auuc(tau: Sequence[float], y: Sequence[float], t: Sequence[int]) -> float:
-        """Compute Area Under Uplift Curve (zero external deps, NumPy 1.x/2.x safe)."""
+    def _compute_auuc(tau: Sequence[float] | Any, y: Sequence[float] | Any, t: Sequence[int] | Any) -> float:
+        """Compute Area Under Uplift Curve (vectorized via NumPy when available, zero-dep fallback)."""
+        try:
+            import numpy as np  # type: ignore[import-untyped]
+
+            tau_arr = np.asarray(tau, dtype=np.float64)
+            if tau_arr.size == 0:
+                return 0.0
+            y_arr = np.asarray(y, dtype=np.float64)
+            t_arr = np.asarray(t, dtype=np.int64)
+            order = np.argsort(-tau_arr, kind="mergesort")
+            y_s = y_arr[order]
+            t_s = t_arr[order]
+            is_t = (t_s == 1).astype(np.float64)
+            is_c = 1.0 - is_t
+            cum_n_t = np.cumsum(is_t)
+            cum_n_c = np.cumsum(is_c)
+            cum_y_t = np.cumsum(y_s * is_t)
+            cum_y_c = np.cumsum(y_s * is_c)
+            lift = (cum_y_t / np.maximum(cum_n_t, 1.0)) - (cum_y_c / np.maximum(cum_n_c, 1.0))
+            return float(np.mean(lift))
+        except ImportError:
+            pass
+
         pairs = sorted(
             zip(
                 (float(v) for v in tau),
@@ -135,8 +168,37 @@ class UpliftModelTrainer(BaseTabularTrainer):
         return float(sum(auuc_values) / len(auuc_values))
 
     @staticmethod
-    def _compute_qini(tau: Sequence[float], y: Sequence[float], t: Sequence[int]) -> float:
+    def _compute_qini(tau: Sequence[float] | Any, y: Sequence[float] | Any, t: Sequence[int] | Any) -> float:
         """Compute scale-invariant normalized Qini coefficient above random targeting."""
+        try:
+            import numpy as np  # type: ignore[import-untyped]
+
+            tau_arr = np.asarray(tau, dtype=np.float64)
+            n = int(tau_arr.size)
+            if n == 0:
+                return 0.0
+            y_arr = np.asarray(y, dtype=np.float64)
+            t_arr = np.asarray(t, dtype=np.int64)
+            order = np.argsort(-tau_arr, kind="mergesort")
+            y_s = y_arr[order]
+            t_s = t_arr[order]
+            is_t = (t_s == 1).astype(np.float64)
+            n_t_total = float(is_t.sum())
+            if n_t_total == 0.0:
+                return 0.0
+            is_c = 1.0 - is_t
+            cum_n_t = np.cumsum(is_t)
+            cum_n_c = np.cumsum(is_c)
+            cum_y_t = np.cumsum(y_s * is_t)
+            cum_y_c = np.cumsum(y_s * is_c)
+            q_vals = cum_y_t - cum_y_c * (cum_n_t / np.maximum(cum_n_c, 1.0))
+            qini_curve = np.concatenate(([0.0], q_vals))
+            area_model = float(np.sum(0.5 * (qini_curve[:-1] + qini_curve[1:])))
+            area_random = 0.5 * n * float(qini_curve[-1])
+            return float((area_model - area_random) / (n * n_t_total))
+        except ImportError:
+            pass
+
         pairs = sorted(
             zip(
                 (float(v) for v in tau),

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
-from src.ml_models.base import BaseTabularTrainer
+from src.ml_models.base import BaseTabularTrainer, TabularInput, fit_with_gpu_fallback
 
 
 class ChannelSelectorTrainer(BaseTabularTrainer):
@@ -23,22 +24,30 @@ class ChannelSelectorTrainer(BaseTabularTrainer):
 
     def fit(
         self,
-        train_records: list[dict[str, Any]],
-        eval_records: list[dict[str, Any]],
+        train_records: TabularInput,
+        eval_records: TabularInput,
         params_override: dict[str, Any] | None = None,
+        extra_callbacks: list[Any] | None = None,
     ) -> dict[str, float]:
         import lightgbm as lgb
         import numpy as np
         from sklearn.metrics import classification_report
         from sklearn.preprocessing import LabelEncoder
 
-        self.validate_training_data(train_records)
-        self.validate_eval_data(eval_records)
+        train_df = self.to_validated_dataframe(train_records, require_target=True)
+        eval_df = self.to_validated_dataframe(eval_records, require_target=True)
 
-        observed_classes = sorted(
-            {str(r[self.target_col]) for r in train_records}
-            | {str(r[self.target_col]) for r in eval_records}
-        )
+        if hasattr(train_df, "columns"):
+            train_labels = train_df[self.target_col].astype(str).tolist()
+        else:
+            train_labels = [str(r[self.target_col]) for r in train_df]
+
+        if hasattr(eval_df, "columns"):
+            eval_labels = eval_df[self.target_col].astype(str).tolist()
+        else:
+            eval_labels = [str(r[self.target_col]) for r in eval_df]
+
+        observed_classes = sorted(set(train_labels) | set(eval_labels))
         if len(observed_classes) < 2:
             raise ValueError(
                 f"[{self.model_name}] Need at least 2 channel classes to train, got {observed_classes}"
@@ -48,24 +57,38 @@ class ChannelSelectorTrainer(BaseTabularTrainer):
         self.label_encoder.fit(observed_classes)
         n_classes = len(self.label_encoder.classes_)
 
-        train_X = np.array([[r[c] for c in self.feature_cols] for r in train_records])
-        train_y = self.label_encoder.transform([str(r[self.target_col]) for r in train_records])
-        eval_X = np.array([[r[c] for c in self.feature_cols] for r in eval_records])
-        eval_y = self.label_encoder.transform([str(r[self.target_col]) for r in eval_records])
+        if hasattr(train_df, "columns"):
+            train_X = train_df[self.feature_cols].to_numpy(dtype=np.float32, copy=False)
+        else:
+            train_X = np.array(
+                [[r[c] for c in self.feature_cols] for r in train_df], dtype=np.float32
+            )
+        train_y = self.label_encoder.transform(train_labels)
 
+        if hasattr(eval_df, "columns"):
+            eval_X = eval_df[self.feature_cols].to_numpy(dtype=np.float32, copy=False)
+        else:
+            eval_X = np.array(
+                [[r[c] for c in self.feature_cols] for r in eval_df], dtype=np.float32
+            )
+        eval_y = self.label_encoder.transform(eval_labels)
+
+        lgb_device = "gpu" if os.getenv("LIGHTGBM_DEVICE", "cpu").strip().lower() == "gpu" else "cpu"
         params: dict[str, Any] = {
             "objective": "multiclass" if n_classes > 2 else "binary",
             "metric": "multi_logloss" if n_classes > 2 else "binary_logloss",
             "num_leaves": 31,
             "learning_rate": 0.05,
             "n_estimators": 300,
+            "n_jobs": -1,
+            "device": lgb_device,
             "verbose": -1,
         }
         params.update(self.default_hyperparameters)
-        if len(train_records) < 500:
+        if len(train_df) < 500:
             params["min_child_samples"] = min(
                 int(params.get("min_child_samples", 20)),
-                max(5, len(train_records) // 10),
+                max(5, len(train_df) // 10),
             )
         if n_classes > 2:
             params["num_class"] = n_classes
@@ -76,12 +99,25 @@ class ChannelSelectorTrainer(BaseTabularTrainer):
             params.update(params_override)
 
         early_stop = params.pop("early_stopping_rounds", 50)
-        self.model = lgb.LGBMClassifier(**params)
-        self.model.fit(
-            train_X,
-            train_y,
-            eval_set=[(eval_X, eval_y)],
-            callbacks=[lgb.early_stopping(early_stop, verbose=False)],
+        callbacks: list[Any] = [lgb.early_stopping(early_stop, verbose=False)]
+        if extra_callbacks:
+            callbacks.extend(extra_callbacks)
+
+        def _fit_lgb(fit_params: dict[str, Any]) -> Any:
+            model = lgb.LGBMClassifier(**fit_params)
+            model.fit(
+                train_X,
+                train_y,
+                eval_set=[(eval_X, eval_y)],
+                callbacks=callbacks,
+            )
+            return model
+
+        self.model = fit_with_gpu_fallback(
+            _fit_lgb,
+            params,
+            gpu_device_key="device",
+            cpu_device_value="cpu",
         )
 
         preds = self.model.predict(eval_X)

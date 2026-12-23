@@ -143,6 +143,203 @@ class ModelFeatureSpec:
                 return errors[:max_errors]
         return errors
 
+    def validate_dataframe(
+        self,
+        df: Any,
+        require_target: bool = True,
+        max_errors: int = 20,
+    ) -> list[str]:
+        """Validate a Pandas (or duck-typed) DataFrame using vectorized column checks.
+
+        Works with real ``pandas.DataFrame`` objects and minimal duck-typed doubles exposing
+        ``__len__``, ``columns``, and ``__getitem__`` returning Series-like objects with
+        ``dtype``, ``isna().any()``, and comparison operators returning boolean Series with ``.any()``.
+        """
+        if len(df) == 0:
+            return [f"[{self.model_name}] Empty dataset provided for validation"]
+
+        try:
+            import pandas as pd  # type: ignore[import-untyped]
+        except ImportError:
+            pd = None  # type: ignore[assignment]
+
+        pd_series_cls = getattr(pd, "Series", None) if pd is not None else None
+        pd_types = getattr(getattr(pd, "api", None), "types", None) if pd is not None else None
+
+        def _is_pd_series(series: Any) -> bool:
+            return isinstance(pd_series_cls, type) and isinstance(series, pd_series_cls) and pd_types is not None
+
+        def _has_na(series: Any) -> bool:
+            return bool(series.isna().any())
+
+        def _is_bool_dtype(series: Any) -> bool:
+            if _is_pd_series(series):
+                return bool(pd_types.is_bool_dtype(series.dtype))
+            dtype_str = str(getattr(series, "dtype", "")).lower()
+            return dtype_str in ("bool", "boolean")
+
+        def _is_int_dtype(series: Any) -> bool:
+            if _is_bool_dtype(series):
+                return False
+            if _is_pd_series(series):
+                return bool(pd_types.is_integer_dtype(series.dtype))
+            dtype_str = str(getattr(series, "dtype", "")).lower()
+            return dtype_str.startswith(("int", "uint"))
+
+        def _is_numeric_dtype(series: Any) -> bool:
+            if _is_bool_dtype(series):
+                return False
+            if _is_pd_series(series):
+                return bool(pd_types.is_numeric_dtype(series.dtype))
+            dtype_str = str(getattr(series, "dtype", "")).lower()
+            return dtype_str.startswith(("int", "uint", "float", "double", "decimal", "number"))
+
+        def _is_str_dtype(series: Any) -> bool:
+            if _is_pd_series(series):
+                return bool(pd_types.is_string_dtype(series.dtype) or pd_types.is_object_dtype(series.dtype))
+            dtype_str = str(getattr(series, "dtype", "")).lower()
+            return dtype_str in ("str", "string", "object", "category") or dtype_str.startswith(
+                ("str", "string", "object", "unicode", "category")
+            )
+
+        def _has_non_finite(series: Any) -> bool:
+            if not _is_pd_series(series):
+                return False
+            try:
+                import numpy as np  # type: ignore[import-untyped]
+
+                return bool(np.isinf(series.to_numpy(dtype=np.float64, copy=False)).any())
+            except Exception:
+                return False
+
+        cols = set(df.columns)
+        errors: list[str] = []
+
+        def _check_field(feat: FeatureFieldSpec) -> None:
+            if feat.name not in cols:
+                errors.append(f"[{self.model_name}] missing column '{feat.name}'")
+                return
+
+            series = df[feat.name]
+            has_na = _has_na(series)
+            if has_na:
+                errors.append(f"[{self.model_name}] column '{feat.name}' contains null/NaN values")
+
+            if feat.dtype == "int":
+                if _is_bool_dtype(series):
+                    errors.append(
+                        f"[{self.model_name}] column '{feat.name}' expected int, got bool dtype ({getattr(series, 'dtype', None)})"
+                    )
+                    return
+                if not _is_int_dtype(series):
+                    errors.append(
+                        f"[{self.model_name}] column '{feat.name}' expected int, got dtype {getattr(series, 'dtype', None)}"
+                    )
+                    return
+            elif feat.dtype == "float":
+                if _is_bool_dtype(series):
+                    errors.append(
+                        f"[{self.model_name}] column '{feat.name}' expected float, got bool dtype ({getattr(series, 'dtype', None)})"
+                    )
+                    return
+                if not _is_numeric_dtype(series):
+                    errors.append(
+                        f"[{self.model_name}] column '{feat.name}' expected float, got dtype {getattr(series, 'dtype', None)}"
+                    )
+                    return
+                if not has_na and _has_non_finite(series):
+                    errors.append(
+                        f"[{self.model_name}] column '{feat.name}' contains non-finite (inf/-inf) values"
+                    )
+                    return
+            elif feat.dtype == "str":
+                if not _is_str_dtype(series):
+                    errors.append(
+                        f"[{self.model_name}] column '{feat.name}' expected str, got dtype {getattr(series, 'dtype', None)}"
+                    )
+                    return
+                non_null = series.dropna() if (has_na and hasattr(series, "dropna")) else series
+                if hasattr(non_null, "str") and hasattr(non_null, "astype"):
+                    if len(non_null) > 0 and bool((non_null.astype(str).str.strip() == "").any()):
+                        errors.append(
+                            f"[{self.model_name}] column '{feat.name}' contains empty/whitespace string values"
+                        )
+                return
+            else:
+                return
+
+            if not has_na:
+                if feat.min_value is not None and bool((series < feat.min_value).any()):
+                    errors.append(
+                        f"[{self.model_name}] column '{feat.name}' has values below min_value={feat.min_value}"
+                    )
+                if feat.max_value is not None and bool((series > feat.max_value).any()):
+                    errors.append(
+                        f"[{self.model_name}] column '{feat.name}' has values above max_value={feat.max_value}"
+                    )
+
+        for feat in self.features:
+            _check_field(feat)
+            if len(errors) >= max_errors:
+                return errors[:max_errors]
+
+        if require_target:
+            if self.treatment_col:
+                if self.treatment_col not in cols:
+                    errors.append(
+                        f"[{self.model_name}] missing treatment column '{self.treatment_col}'"
+                    )
+                else:
+                    t_series = df[self.treatment_col]
+                    t_has_na = _has_na(t_series)
+                    if t_has_na:
+                        errors.append(
+                            f"[{self.model_name}] treatment column '{self.treatment_col}' contains null/NaN values"
+                        )
+                    elif _is_bool_dtype(t_series) or not _is_int_dtype(t_series):
+                        errors.append(
+                            f"[{self.model_name}] treatment column '{self.treatment_col}' expected binary int (0/1), got dtype {getattr(t_series, 'dtype', None)}"
+                        )
+                    else:
+                        invalid_binary = (
+                            bool((~t_series.isin([0, 1])).any())
+                            if hasattr(t_series, "isin")
+                            else (bool((t_series < 0).any()) or bool((t_series > 1).any()))
+                        )
+                        if invalid_binary:
+                            errors.append(
+                                f"[{self.model_name}] treatment column '{self.treatment_col}' contains non-binary values outside {{0, 1}}"
+                            )
+
+            if self.duration_col:
+                if self.duration_col not in cols:
+                    errors.append(
+                        f"[{self.model_name}] missing duration column '{self.duration_col}'"
+                    )
+                else:
+                    d_series = df[self.duration_col]
+                    d_has_na = _has_na(d_series)
+                    if d_has_na:
+                        errors.append(
+                            f"[{self.model_name}] duration column '{self.duration_col}' contains null/NaN values"
+                        )
+                    elif _is_bool_dtype(d_series) or not _is_numeric_dtype(d_series):
+                        errors.append(
+                            f"[{self.model_name}] duration column '{self.duration_col}' expected non-negative float, got dtype {getattr(d_series, 'dtype', None)}"
+                        )
+                    elif _has_non_finite(d_series):
+                        errors.append(
+                            f"[{self.model_name}] duration column '{self.duration_col}' contains non-finite (inf/-inf) values"
+                        )
+                    elif bool((d_series < 0.0).any()):
+                        errors.append(
+                            f"[{self.model_name}] duration column '{self.duration_col}' contains negative values"
+                        )
+
+            _check_field(self.target)
+
+        return errors[:max_errors]
+
 
 class FeatureSchemaRegistry:
     """Registry loaded from configs/feature_schema.yaml."""
