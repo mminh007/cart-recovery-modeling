@@ -18,8 +18,8 @@ Safety guarantees on ``pull``:
 from __future__ import annotations
 
 import argparse
-import io
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -34,6 +34,8 @@ from typing import Any, Callable
 RunCmdFn = Callable[..., subprocess.CompletedProcess[bytes]]
 
 _EXTRACT_CHUNK_BYTES = 64 * 1024
+_NTFS_ILLEGAL_TRANSLATION = str.maketrans({ch: "_" for ch in ':<>"|?*'})
+_SQLITE_SIDECARS = ("mlruns/mlflow.db-wal", "mlruns/mlflow.db-shm")
 
 
 @dataclass(frozen=True)
@@ -93,6 +95,21 @@ def _validate_tar_member(member: tarfile.TarInfo) -> None:
         raise RuntimeError(f"Unsafe archive member path (tar-slip detected): {name}")
 
 
+def _sanitize_member_relpath(
+    rel_parts: tuple[str, ...],
+    *,
+    ntfs: bool | None = None,
+) -> tuple[str, ...]:
+    """Sanitize NTFS-illegal characters (e.g. colons in Airflow ISO log paths) on Windows."""
+    use_ntfs = (os.name == "nt") if ntfs is None else ntfs
+    if not use_ntfs or not rel_parts or rel_parts[0] != "airflow_logs":
+        return rel_parts
+    sanitized = tuple(part.translate(_NTFS_ILLEGAL_TRANSLATION) for part in rel_parts)
+    if any(part in ("", ".", "..") for part in sanitized):
+        raise RuntimeError(f"Unsafe archive member path after sanitization: {rel_parts!r}")
+    return sanitized
+
+
 def _extract_validated_tar_to_staging(archive_path: Path, staging_dir: Path) -> list[str]:
     """Validate gzip/tar integrity and safety of all entries before extracting to staging."""
     staging_root = staging_dir.resolve()
@@ -123,7 +140,9 @@ def _extract_validated_tar_to_staging(archive_path: Path, staging_dir: Path) -> 
                     normalized_rel = normalized_rel[2:]
                 if normalized_rel in ("", "."):
                     continue
-                rel_posix = PurePosixPath(normalized_rel)
+                raw_parts = PurePosixPath(normalized_rel).parts
+                safe_parts = _sanitize_member_relpath(raw_parts)
+                rel_posix = PurePosixPath(*safe_parts)
                 target = (staging_root / Path(*rel_posix.parts)).resolve()
                 if not target.is_relative_to(staging_root):
                     raise RuntimeError(
@@ -148,6 +167,8 @@ def _extract_validated_tar_to_staging(archive_path: Path, staging_dir: Path) -> 
 
 def _copy_staging_into_local(staging_dir: Path, local_dir: Path, rel_paths: list[str]) -> None:
     local_root = local_dir.resolve()
+    rel_set = set(rel_paths)
+
     for rel_str in rel_paths:
         rel_posix = PurePosixPath(rel_str)
         src = staging_dir / Path(*rel_posix.parts)
@@ -156,6 +177,13 @@ def _copy_staging_into_local(staging_dir: Path, local_dir: Path, rel_paths: list
             raise RuntimeError(f"Unsafe destination path (escapes local_dir): {rel_str}")
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
+
+    # Remove stale local SQLite WAL/SHM sidecars when replacing mlflow.db without matching sidecars.
+    if "mlruns/mlflow.db" in rel_set:
+        for sidecar_rel in _SQLITE_SIDECARS:
+            if sidecar_rel not in rel_set:
+                sidecar_path = local_root / Path(*PurePosixPath(sidecar_rel).parts)
+                sidecar_path.unlink(missing_ok=True)
 
 
 def backup_local_state(
@@ -206,13 +234,15 @@ def backup_local_state(
 def _build_remote_pull_command(cfg: VastSyncConfig) -> str:
     quoted_remote = shlex.quote(cfg.remote_dir)
     lines = [
-        f"cd {quoted_remote}",
+        f"cd {quoted_remote} || exit 1",
+        "if [ -f .env ]; then set -a; . ./.env; set +a; fi",
         "trap 'rm -rf .sync_tmp' EXIT",
         "mkdir -p .sync_tmp",
         (
-            "PGPASSWORD=\"${POSTGRES_PASSWORD:-airflow}\" "
-            "pg_dump -U \"${POSTGRES_USER:-airflow}\" -h 127.0.0.1 "
-            "\"${POSTGRES_DB:-airflow}\" > .sync_tmp/airflow_pg.sql 2>/dev/null "
+            'PGPASSWORD="${POSTGRES_PASSWORD:-airflow}" '
+            'pg_dump --clean --if-exists --no-owner '
+            '-U "${POSTGRES_USER:-airflow}" -h 127.0.0.1 '
+            '"${POSTGRES_DB:-airflow}" > .sync_tmp/airflow_pg.sql 2>/dev/null '
             "|| rm -f .sync_tmp/airflow_pg.sql"
         ),
         "ITEMS=()",
@@ -239,7 +269,7 @@ def _build_remote_pull_command(cfg: VastSyncConfig) -> str:
             'tar czf - "${ITEMS[@]}"',
         ]
     )
-    return " ; ".join(lines)
+    return "\n".join(lines)
 
 
 def pull_from_vast(
@@ -254,26 +284,42 @@ def pull_from_vast(
     # Step 1: Always back up local state BEFORE attempting any remote download or mutation.
     backup_dir = backup_local_state(local_dir, run_cmd=runner)
 
-    # Step 2: Stream remote .tar.gz archive over SSH.
+    # Step 2: Stream remote .tar.gz archive directly into a staging temp file.
     ssh_cmd = [*_build_ssh_base_cmd(cfg), _build_remote_pull_command(cfg)]
-    ssh_res = runner(ssh_cmd, capture_output=True)
-    if ssh_res.returncode != 0:
-        raise RuntimeError(
-            f"SSH pull failed (exit {ssh_res.returncode}): {_decode_stderr(ssh_res.stderr)}"
-        )
-
-    payload = ssh_res.stdout
-    if not isinstance(payload, (bytes, bytearray)) or len(payload) == 0:
-        raise RuntimeError("SSH pull returned an empty archive stream")
-
-    # Step 3: Stage, validate integrity & paths, and extract into an isolated temp directory.
     with tempfile.TemporaryDirectory(prefix="vast_sync_pull_") as tmp_root:
         tmp_path = Path(tmp_root)
         archive_path = tmp_path / "remote_state.tar.gz"
         staging_dir = tmp_path / "extracted"
         staging_dir.mkdir(parents=True, exist_ok=True)
-        archive_path.write_bytes(bytes(payload))
 
+        if run_cmd is None:
+            with archive_path.open("wb") as archive_fh:
+                ssh_res = subprocess.run(
+                    ssh_cmd,
+                    stdout=archive_fh,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+            if ssh_res.returncode != 0:
+                raise RuntimeError(
+                    f"SSH pull failed (exit {ssh_res.returncode}): "
+                    f"{_decode_stderr(ssh_res.stderr)}"
+                )
+            if archive_path.stat().st_size == 0:
+                raise RuntimeError("SSH pull returned an empty archive stream")
+        else:
+            ssh_res = run_cmd(ssh_cmd, capture_output=True)
+            if ssh_res.returncode != 0:
+                raise RuntimeError(
+                    f"SSH pull failed (exit {ssh_res.returncode}): "
+                    f"{_decode_stderr(ssh_res.stderr)}"
+                )
+            payload = ssh_res.stdout
+            if not isinstance(payload, (bytes, bytearray)) or len(payload) == 0:
+                raise RuntimeError("SSH pull returned an empty archive stream")
+            archive_path.write_bytes(bytes(payload))
+
+        # Step 3: Validate integrity & paths and extract into the isolated staging directory.
         extracted_files = _extract_validated_tar_to_staging(archive_path, staging_dir)
 
         # Step 4: Promote validated files into local_dir only after staging succeeds.
@@ -285,25 +331,39 @@ def pull_from_vast(
     if cfg.docker_restore:
         sync_tmp_dir = local_dir / ".sync_tmp"
         sql_dump_path = sync_tmp_dir / "airflow_pg.sql"
+        psql_cmd = [
+            "docker",
+            "compose",
+            "exec",
+            "-T",
+            "postgres",
+            "psql",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-U",
+            "airflow",
+            "-d",
+            "airflow",
+        ]
         try:
             if sql_dump_path.is_file():
-                psql_res = runner(
-                    [
-                        "docker",
-                        "compose",
-                        "exec",
-                        "-T",
-                        "postgres",
-                        "psql",
-                        "-U",
-                        "airflow",
-                        "-d",
-                        "airflow",
-                    ],
-                    input=sql_dump_path.read_bytes(),
-                    cwd=str(local_dir),
-                    capture_output=True,
-                )
+                if run_cmd is None:
+                    with sql_dump_path.open("rb") as sql_fh:
+                        psql_res = subprocess.run(
+                            psql_cmd,
+                            stdin=sql_fh,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            cwd=str(local_dir),
+                            check=False,
+                        )
+                else:
+                    psql_res = run_cmd(
+                        psql_cmd,
+                        input=sql_dump_path.read_bytes(),
+                        cwd=str(local_dir),
+                        capture_output=True,
+                    )
                 if psql_res.returncode != 0:
                     raise RuntimeError(
                         f"Postgres restore failed (exit {psql_res.returncode}): "
@@ -374,74 +434,106 @@ def _collect_push_files(
     return unique
 
 
-def _build_push_bundle(
+def _write_push_bundle(
+    bundle_path: Path,
     local_dir: Path,
     include_parquet: bool,
     include_models: bool,
-    run_cmd: Callable[..., Any],
-) -> tuple[bytes, list[str]]:
+    run_cmd: Callable[..., Any] | None,
+) -> list[str]:
     local_files = _collect_push_files(local_dir, include_parquet, include_models)
     included: list[str] = []
+    pg_dump_cmd = [
+        "docker",
+        "compose",
+        "exec",
+        "-T",
+        "postgres",
+        "pg_dump",
+        "--clean",
+        "--if-exists",
+        "--no-owner",
+        "-U",
+        "airflow",
+        "airflow",
+    ]
 
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-        for file_path in local_files:
-            arcname = file_path.relative_to(local_dir).as_posix()
-            tf.add(file_path, arcname=arcname, recursive=False)
-            included.append(arcname)
-
-        # Best-effort local PostgreSQL dump
+    with tempfile.TemporaryDirectory(prefix="vast_sync_pg_") as pg_tmp:
+        pg_dump_path = Path(pg_tmp) / "airflow_pg.sql"
+        has_pg_dump = False
         try:
-            dump_res = run_cmd(
-                [
-                    "docker",
-                    "compose",
-                    "exec",
-                    "-T",
-                    "postgres",
-                    "pg_dump",
-                    "-U",
-                    "airflow",
-                    "airflow",
-                ],
-                cwd=str(local_dir),
-                capture_output=True,
-            )
-            if dump_res.returncode == 0 and isinstance(dump_res.stdout, bytes) and dump_res.stdout:
-                dump_bytes = dump_res.stdout
-                info = tarfile.TarInfo(name=".sync_tmp/airflow_pg.sql")
-                info.size = len(dump_bytes)
-                tf.addfile(info, io.BytesIO(dump_bytes))
-                included.append(".sync_tmp/airflow_pg.sql")
+            if run_cmd is None:
+                with pg_dump_path.open("wb") as dump_fh:
+                    dump_res = subprocess.run(
+                        pg_dump_cmd,
+                        stdout=dump_fh,
+                        stderr=subprocess.PIPE,
+                        cwd=str(local_dir),
+                        check=False,
+                    )
+                has_pg_dump = dump_res.returncode == 0 and pg_dump_path.stat().st_size > 0
+            else:
+                dump_res = run_cmd(pg_dump_cmd, cwd=str(local_dir), capture_output=True)
+                if (
+                    dump_res.returncode == 0
+                    and isinstance(dump_res.stdout, bytes)
+                    and dump_res.stdout
+                ):
+                    pg_dump_path.write_bytes(dump_res.stdout)
+                    has_pg_dump = True
         except (OSError, subprocess.SubprocessError):
-            pass
+            has_pg_dump = False
 
-    return buf.getvalue(), sorted(included)
+        with tarfile.open(bundle_path, mode="w:gz") as tf:
+            for file_path in local_files:
+                arcname = file_path.relative_to(local_dir).as_posix()
+                tf.add(file_path, arcname=arcname, recursive=False)
+                included.append(arcname)
+
+            if has_pg_dump:
+                tf.add(pg_dump_path, arcname=".sync_tmp/airflow_pg.sql", recursive=False)
+                included.append(".sync_tmp/airflow_pg.sql")
+
+    return sorted(included)
 
 
 def push_to_vast(
     cfg: VastSyncConfig,
     run_cmd: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Bundle local MLOps state as ``.tar.gz`` and stream it to vast.ai over SSH."""
+    """Bundle local MLOps state as ``.tar.gz`` on disk and stream it to vast.ai over SSH."""
     local_dir = Path(cfg.local_dir)
-    runner = run_cmd or _default_run_cmd
-
-    archive_bytes, included_files = _build_push_bundle(
-        local_dir=local_dir,
-        include_parquet=cfg.include_parquet,
-        include_models=cfg.include_models,
-        run_cmd=runner,
-    )
-
     quoted_remote = shlex.quote(cfg.remote_dir)
     remote_cmd = f"mkdir -p {quoted_remote} && tar xzf - -C {quoted_remote}"
     ssh_cmd = [*_build_ssh_base_cmd(cfg), remote_cmd]
-    ssh_res = runner(ssh_cmd, input=archive_bytes, capture_output=True)
-    if ssh_res.returncode != 0:
-        raise RuntimeError(
-            f"SSH push failed (exit {ssh_res.returncode}): {_decode_stderr(ssh_res.stderr)}"
+
+    with tempfile.TemporaryDirectory(prefix="vast_sync_push_") as tmp_root:
+        bundle_path = Path(tmp_root) / "push_bundle.tar.gz"
+        included_files = _write_push_bundle(
+            bundle_path=bundle_path,
+            local_dir=local_dir,
+            include_parquet=cfg.include_parquet,
+            include_models=cfg.include_models,
+            run_cmd=run_cmd,
         )
+        archive_size = bundle_path.stat().st_size
+
+        if run_cmd is None:
+            with bundle_path.open("rb") as bundle_fh:
+                ssh_res = subprocess.run(
+                    ssh_cmd,
+                    stdin=bundle_fh,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+        else:
+            ssh_res = run_cmd(ssh_cmd, input=bundle_path.read_bytes(), capture_output=True)
+
+        if ssh_res.returncode != 0:
+            raise RuntimeError(
+                f"SSH push failed (exit {ssh_res.returncode}): {_decode_stderr(ssh_res.stderr)}"
+            )
 
     return {
         "status": "pushed",
@@ -450,7 +542,7 @@ def push_to_vast(
         "remote_dir": cfg.remote_dir,
         "included_files": included_files,
         "file_count": len(included_files),
-        "archive_bytes": len(archive_bytes),
+        "archive_bytes": archive_size,
     }
 
 

@@ -12,6 +12,8 @@ import pytest
 
 from scripts.vast_sync import (
     VastSyncConfig,
+    _build_remote_pull_command,
+    _sanitize_member_relpath,
     backup_local_state,
     pull_from_vast,
     push_to_vast,
@@ -342,3 +344,155 @@ def test_docker_compose_and_gitignore_align_with_vast_sync() -> None:
     gitignore = Path(".gitignore").read_text(encoding="utf-8")
     for entry in (".backups/", "airflow_logs/", ".airflow_home/", ".sync_tmp/"):
         assert entry in gitignore
+
+
+def test_remote_pull_command_is_valid_multiline_bash() -> None:
+    cfg = VastSyncConfig(
+        host="root@1.2.3.4",
+        port=41234,
+        remote_dir="/workspace/my repo/fine-tuning",
+        include_parquet=True,
+        include_models=True,
+    )
+    cmd = _build_remote_pull_command(cfg)
+    assert "do ;" not in cmd
+    assert "\n" in cmd
+    assert "cd '/workspace/my repo/fine-tuning' || exit 1" in cmd
+    assert ". ./.env" in cmd
+    assert "--clean --if-exists --no-owner" in cmd
+
+
+def test_pull_sanitizes_airflow_iso_timestamp_colons_on_ntfs(tmp_path: Path) -> None:
+    assert _sanitize_member_relpath(
+        ("airflow_logs", "dag_id=d", "run_id=manual__2026-04-01T12:00:00+00:00", "1.log"),
+        ntfs=True,
+    ) == ("airflow_logs", "dag_id=d", "run_id=manual__2026-04-01T12_00_00+00_00", "1.log")
+    assert _sanitize_member_relpath(
+        ("airflow_logs", "dag_id=d", "run_id=manual__2026-04-01T12:00:00+00:00", "1.log"),
+        ntfs=False,
+    ) == ("airflow_logs", "dag_id=d", "run_id=manual__2026-04-01T12:00:00+00:00", "1.log")
+
+    tar_bytes = _build_fake_remote_tar_bytes(
+        {
+            "airflow_logs/dag_id=cart_abandon_ml_training/"
+            "run_id=manual__2026-04-01T12:00:00+00:00/1.log": b"airflow iso log"
+        }
+    )
+
+    def _runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if cmd[0] == "ssh":
+            return subprocess.CompletedProcess(cmd, 0, stdout=tar_bytes, stderr=b"")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    cfg = VastSyncConfig(host="root@1.2.3.4", port=41234, local_dir=tmp_path, docker_restore=False)
+    res = pull_from_vast(cfg, run_cmd=_runner)
+    assert res["status"] == "pulled"
+    expected_log = (
+        tmp_path
+        / "airflow_logs"
+        / "dag_id=cart_abandon_ml_training"
+        / "run_id=manual__2026-04-01T12_00_00+00_00"
+        / "1.log"
+    )
+    assert expected_log.read_bytes() == b"airflow iso log"
+
+
+def test_pull_removes_stale_sqlite_wal_and_shm_sidecars_after_backup(tmp_path: Path) -> None:
+    mlruns = tmp_path / "mlruns"
+    mlruns.mkdir()
+    (mlruns / "mlflow.db").write_bytes(b"OLD_DB")
+    (mlruns / "mlflow.db-wal").write_bytes(b"STALE_WAL")
+    (mlruns / "mlflow.db-shm").write_bytes(b"STALE_SHM")
+
+    tar_bytes = _build_fake_remote_tar_bytes()
+
+    def _runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if cmd[0] == "ssh":
+            return subprocess.CompletedProcess(cmd, 0, stdout=tar_bytes, stderr=b"")
+        return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"")
+
+    cfg = VastSyncConfig(host="root@1.2.3.4", port=41234, local_dir=tmp_path, docker_restore=False)
+    pull_from_vast(cfg, run_cmd=_runner)
+
+    # New DB promoted and stale sidecars unlinked
+    assert (mlruns / "mlflow.db").read_bytes() == b"SQLITE_V1_AND_V2"
+    assert not (mlruns / "mlflow.db-wal").exists()
+    assert not (mlruns / "mlflow.db-shm").exists()
+
+    # Original DB + sidecars remain safely preserved in backup
+    backups = list((tmp_path / ".backups").glob("local_before_pull_*"))
+    assert len(backups) == 1
+    assert (backups[0] / "mlruns" / "mlflow.db").read_bytes() == b"OLD_DB"
+    assert (backups[0] / "mlruns" / "mlflow.db-wal").read_bytes() == b"STALE_WAL"
+    assert (backups[0] / "mlruns" / "mlflow.db-shm").read_bytes() == b"STALE_SHM"
+
+
+def test_pull_docker_restore_uses_on_error_stop(tmp_path: Path) -> None:
+    tar_bytes = _build_fake_remote_tar_bytes()
+    recorded: list[list[str]] = []
+
+    def _runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        recorded.append(cmd)
+        if cmd[0] == "ssh":
+            return subprocess.CompletedProcess(cmd, 0, stdout=tar_bytes, stderr=b"")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    cfg = VastSyncConfig(host="root@1.2.3.4", port=41234, local_dir=tmp_path, docker_restore=True)
+    pull_from_vast(cfg, run_cmd=_runner)
+
+    psql_calls = [cmd for cmd in recorded if "psql" in cmd]
+    assert len(psql_calls) == 1
+    assert "-v" in psql_calls[0]
+    assert "ON_ERROR_STOP=1" in psql_calls[0]
+
+
+def test_pull_and_push_default_runner_stream_via_file_handles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tar_bytes = _build_fake_remote_tar_bytes()
+    pull_modes: list[tuple[str, bool]] = []
+
+    def _fake_subprocess_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if cmd[0] == "ssh" and "tar czf -" in cmd[-1]:
+            stdout_fh = kwargs.get("stdout")
+            assert stdout_fh is not None and hasattr(stdout_fh, "write")
+            stdout_fh.write(tar_bytes)
+            pull_modes.append(("pull_ssh_stream", True))
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+        if cmd[0] == "ssh" and "tar xzf -" in cmd[-1]:
+            stdin_fh = kwargs.get("stdin")
+            assert stdin_fh is not None and hasattr(stdin_fh, "read")
+            data = stdin_fh.read()
+            assert len(data) > 0
+            pull_modes.append(("push_ssh_stream", True))
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+        return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"no docker")
+
+    monkeypatch.setattr(subprocess, "run", _fake_subprocess_run)
+
+    pull_cfg = VastSyncConfig(
+        host="root@1.2.3.4",
+        port=41234,
+        local_dir=tmp_path,
+        docker_restore=False,
+    )
+    pull_res = pull_from_vast(pull_cfg)
+    assert pull_res["status"] == "pulled"
+    assert (tmp_path / "mlruns" / "mlflow.db").read_bytes() == b"SQLITE_V1_AND_V2"
+
+    push_res = push_to_vast(pull_cfg)
+    assert push_res["status"] == "pushed"
+    assert ("pull_ssh_stream", True) in pull_modes
+    assert ("push_ssh_stream", True) in pull_modes
+
+
+def test_vast_mlops_up_uses_safe_psql_vars_and_pg_hba_regex() -> None:
+    raw = Path("scripts/vast_mlops_up.sh").read_bytes()
+    assert b"\r" not in raw
+    script = raw.decode("utf-8")
+    assert "runuser -u postgres -- psql -v ON_ERROR_STOP=1" in script
+    assert ":'db_user'" in script
+    assert ":'db_pass'" in script
+    assert ":'db_name'" in script
+    assert r"grep -qE '^[[:space:]]*host[[:space:]].*127\.0\.0\.1/32'" in script

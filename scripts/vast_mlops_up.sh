@@ -85,7 +85,7 @@ if [ -n "${PG_CONF}" ]; then
 fi
 
 PG_HBA="$(find /etc/postgresql -name pg_hba.conf 2>/dev/null | head -n 1 || true)"
-if [ -n "${PG_HBA}" ] && ! grep -q "127.0.0.1/32" "${PG_HBA}"; then
+if [ -n "${PG_HBA}" ] && ! grep -qE '^[[:space:]]*host[[:space:]].*127\.0\.0\.1/32' "${PG_HBA}"; then
     echo "host all all 127.0.0.1/32 md5" >> "${PG_HBA}"
 fi
 
@@ -100,23 +100,22 @@ for _ in $(seq 1 30); do
 done
 pg_isready -h 127.0.0.1 -p 5432
 
-# Idempotently create airflow role and database
-su - postgres -c "psql -v ON_ERROR_STOP=1" <<SQL
-DO \$\$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${POSTGRES_USER}') THEN
-        CREATE ROLE ${POSTGRES_USER} WITH LOGIN PASSWORD '${POSTGRES_PASSWORD}';
-    ELSE
-        ALTER ROLE ${POSTGRES_USER} WITH LOGIN PASSWORD '${POSTGRES_PASSWORD}';
-    END IF;
-END
-\$\$;
-SQL
+# Idempotently create airflow role and database using safe psql -v variable binding
+runuser -u postgres -- psql -v ON_ERROR_STOP=1 \
+    -v db_user="${POSTGRES_USER}" \
+    -v db_pass="${POSTGRES_PASSWORD}" \
+    -v db_name="${POSTGRES_DB}" <<'SQL'
+SELECT format('CREATE ROLE %I WITH LOGIN PASSWORD %L', :'db_user', :'db_pass')
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'db_user')\gexec
 
-if ! su - postgres -c "psql -tAc \"SELECT 1 FROM pg_database WHERE datname='${POSTGRES_DB}'\"" | grep -q 1; then
-    su - postgres -c "createdb -O ${POSTGRES_USER} ${POSTGRES_DB}"
-fi
-su - postgres -c "psql -v ON_ERROR_STOP=1 -c \"GRANT ALL PRIVILEGES ON DATABASE ${POSTGRES_DB} TO ${POSTGRES_USER};\""
+SELECT format('ALTER ROLE %I WITH LOGIN PASSWORD %L', :'db_user', :'db_pass')
+WHERE EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'db_user')\gexec
+
+SELECT format('CREATE DATABASE %I OWNER %I', :'db_name', :'db_user')
+WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'db_name')\gexec
+
+SELECT format('GRANT ALL PRIVILEGES ON DATABASE %I TO %I', :'db_name', :'db_user')\gexec
+SQL
 
 # Install Python package extras + pinned Airflow
 echo "[Setup] Installing project extras [ml,mlops] and apache-airflow==2.8.1..."
