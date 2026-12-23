@@ -17,6 +17,7 @@ from typing import Any
 from src.llm_finetune.data_builder import evaluate_sft_guardrails
 from src.utils.config_loader import load_yaml_config
 from src.utils.mlflow_config import log_run_to_mlflow
+from src.utils.wandb_tracker import WandbRunContext
 
 LLM_QUALITY_GATES: dict[str, tuple[str, float]] = {
     "hallucination_rate": ("max", 0.0),
@@ -100,76 +101,6 @@ def run_sft_stage(
     if not train_rows or not eval_rows:
         raise ValueError("SFT train/eval JSONL files must be non-empty")
 
-    if mode == "qlora":
-        try:
-            import torch  # type: ignore[import-not-found]
-            from datasets import Dataset  # type: ignore[import-not-found]
-            from peft import LoraConfig  # type: ignore[import-not-found]
-            from transformers import (  # type: ignore[import-not-found]
-                AutoModelForCausalLM,
-                AutoTokenizer,
-                BitsAndBytesConfig,
-                TrainingArguments,
-            )
-            from trl import SFTTrainer  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise RuntimeError(
-                "QLoRA mode requires GPU libraries: "
-                "pip install torch transformers datasets peft trl bitsandbytes accelerate"
-            ) from exc
-
-        if not torch.cuda.is_available():
-            raise RuntimeError("QLoRA mode requires a CUDA GPU (use --mode smoke on CPU).")
-
-        qlora_cfg = cfg.get("qlora", {})
-        train_cfg = cfg.get("training", {})
-        bnb_config = BitsAndBytesConfig(
-            load_in_4bit=bool(qlora_cfg.get("load_in_4bit", True)),
-            bnb_4bit_quant_type=str(qlora_cfg.get("bnb_4bit_quant_type", "nf4")),
-            bnb_4bit_compute_dtype=torch.bfloat16,
-        )
-        tokenizer = AutoTokenizer.from_pretrained(base_model)
-        if tokenizer.pad_token is None:
-            tokenizer.pad_token = tokenizer.eos_token
-        model = AutoModelForCausalLM.from_pretrained(
-            base_model, quantization_config=bnb_config, device_map="auto"
-        )
-        peft_config = LoraConfig(
-            r=int(qlora_cfg.get("r", 16)),
-            lora_alpha=int(qlora_cfg.get("lora_alpha", 32)),
-            lora_dropout=float(qlora_cfg.get("lora_dropout", 0.05)),
-            task_type="CAUSAL_LM",
-        )
-        train_ds = Dataset.from_list(
-            [{"text": tokenizer.apply_chat_template(r["messages"], tokenize=False)} for r in train_rows]
-        )
-        eval_ds = Dataset.from_list(
-            [{"text": tokenizer.apply_chat_template(r["messages"], tokenize=False)} for r in eval_rows]
-        )
-        args = TrainingArguments(
-            output_dir=str(out_dir),
-            per_device_train_batch_size=int(train_cfg.get("per_device_train_batch_size", 4)),
-            gradient_accumulation_steps=int(train_cfg.get("gradient_accumulation_steps", 4)),
-            learning_rate=float(train_cfg.get("learning_rate", 2e-4)),
-            num_train_epochs=float(train_cfg.get("num_train_epochs", 3)),
-            bf16=bool(train_cfg.get("bf16", True)),
-            logging_steps=int(train_cfg.get("logging_steps", 20)),
-            save_strategy="epoch",
-            report_to="none",
-        )
-        trainer = SFTTrainer(
-            model=model,
-            tokenizer=tokenizer,
-            train_dataset=train_ds,
-            eval_dataset=eval_ds,
-            peft_config=peft_config,
-            dataset_text_field="text",
-            max_seq_length=int(cfg.get("max_seq_length", 2048)),
-            args=args,
-        )
-        trainer.train()
-        trainer.save_model(str(out_dir))
-
     lineage_meta = {
         k: v
         for k, v in {
@@ -178,7 +109,104 @@ def run_sft_stage(
         }.items()
         if v
     }
-    guardrail_metrics = evaluate_sft_guardrails(eval_rows)
+    run_name = f"sft-{Path(base_model).name}-{mode}"
+    if preprocess_version:
+        run_name = f"{run_name}-{preprocess_version}"
+    wb_tags = ["llm_finetune", "sft", mode] + ([preprocess_version] if preprocess_version else [])
+    run_params = {
+        "base_model": base_model,
+        "mode": mode,
+        "train_rows": len(train_rows),
+        "eval_rows": len(eval_rows),
+        **cfg.get("qlora", {}),
+        **lineage_meta,
+    }
+    wandb_run_id: str | None = None
+    wandb_run_url: str | None = None
+
+    with WandbRunContext(
+        run_name=run_name,
+        job_type="llm_sft",
+        config=run_params,
+        tags=wb_tags,
+        group=preprocess_version,
+        enabled=(mode != "smoke"),
+    ) as wb:
+        if mode == "qlora":
+            try:
+                import torch  # type: ignore[import-not-found]
+                from datasets import Dataset  # type: ignore[import-not-found]
+                from peft import LoraConfig  # type: ignore[import-not-found]
+                from transformers import (  # type: ignore[import-not-found]
+                    AutoModelForCausalLM,
+                    AutoTokenizer,
+                    BitsAndBytesConfig,
+                    TrainingArguments,
+                )
+                from trl import SFTTrainer  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise RuntimeError(
+                    "QLoRA mode requires GPU libraries: "
+                    "pip install torch transformers datasets peft trl bitsandbytes accelerate"
+                ) from exc
+
+            if not torch.cuda.is_available():
+                raise RuntimeError("QLoRA mode requires a CUDA GPU (use --mode smoke on CPU).")
+
+            qlora_cfg = cfg.get("qlora", {})
+            train_cfg = cfg.get("training", {})
+            bnb_config = BitsAndBytesConfig(
+                load_in_4bit=bool(qlora_cfg.get("load_in_4bit", True)),
+                bnb_4bit_quant_type=str(qlora_cfg.get("bnb_4bit_quant_type", "nf4")),
+                bnb_4bit_compute_dtype=torch.bfloat16,
+            )
+            tokenizer = AutoTokenizer.from_pretrained(base_model)
+            if tokenizer.pad_token is None:
+                tokenizer.pad_token = tokenizer.eos_token
+            model = AutoModelForCausalLM.from_pretrained(
+                base_model, quantization_config=bnb_config, device_map="auto"
+            )
+            peft_config = LoraConfig(
+                r=int(qlora_cfg.get("r", 16)),
+                lora_alpha=int(qlora_cfg.get("lora_alpha", 32)),
+                lora_dropout=float(qlora_cfg.get("lora_dropout", 0.05)),
+                task_type="CAUSAL_LM",
+            )
+            train_ds = Dataset.from_list(
+                [{"text": tokenizer.apply_chat_template(r["messages"], tokenize=False)} for r in train_rows]
+            )
+            eval_ds = Dataset.from_list(
+                [{"text": tokenizer.apply_chat_template(r["messages"], tokenize=False)} for r in eval_rows]
+            )
+            args = TrainingArguments(
+                output_dir=str(out_dir),
+                per_device_train_batch_size=int(train_cfg.get("per_device_train_batch_size", 4)),
+                gradient_accumulation_steps=int(train_cfg.get("gradient_accumulation_steps", 4)),
+                learning_rate=float(train_cfg.get("learning_rate", 2e-4)),
+                num_train_epochs=float(train_cfg.get("num_train_epochs", 3)),
+                bf16=bool(train_cfg.get("bf16", True)),
+                logging_steps=int(train_cfg.get("logging_steps", 20)),
+                save_strategy="epoch",
+                report_to="none",
+            )
+            trainer = SFTTrainer(
+                model=model,
+                tokenizer=tokenizer,
+                train_dataset=train_ds,
+                eval_dataset=eval_ds,
+                peft_config=peft_config,
+                dataset_text_field="text",
+                max_seq_length=int(cfg.get("max_seq_length", 2048)),
+                args=args,
+            )
+            trainer.train()
+            trainer.save_model(str(out_dir))
+
+        guardrail_metrics = evaluate_sft_guardrails(eval_rows)
+        wb.log_metrics(guardrail_metrics)
+        wandb_run_id = wb.run_id
+        wandb_run_url = wb.run_url
+
     manifest = {
         "stage": "sft",
         "mode": mode,
@@ -195,23 +223,18 @@ def run_sft_stage(
 
     mlflow_info = None
     if enable_mlflow:
-        run_name = f"sft-{Path(base_model).name}-{mode}"
-        if preprocess_version:
-            run_name = f"{run_name}-{preprocess_version}"
+        mlflow_tags = {"pipeline": "llm_finetune", "stage": "sft", "mode": mode, **lineage_meta}
+        if wandb_run_id:
+            mlflow_tags["wandb_run_id"] = wandb_run_id
+        if wandb_run_url:
+            mlflow_tags["wandb_run_url"] = wandb_run_url
         mlflow_info = log_run_to_mlflow(
             experiment_key="llm_sft",
             run_name=run_name,
-            params={
-                "base_model": base_model,
-                "mode": mode,
-                "train_rows": len(train_rows),
-                "eval_rows": len(eval_rows),
-                **cfg.get("qlora", {}),
-                **lineage_meta,
-            },
+            params=run_params,
             metrics=guardrail_metrics,
             artifact_paths=[manifest_path, Path(sft_config_path)],
-            tags={"pipeline": "llm_finetune", "stage": "sft", "mode": mode, **lineage_meta},
+            tags=mlflow_tags,
         )
 
     return {
@@ -262,71 +285,6 @@ def run_dpo_stage(
     if not dpo_rows:
         raise ValueError(f"DPO dataset at {dpo_path} is empty")
 
-    if mode == "qlora":
-        try:
-            import torch  # type: ignore[import-not-found]
-            from datasets import Dataset  # type: ignore[import-not-found]
-            from transformers import (  # type: ignore[import-not-found]
-                AutoModelForCausalLM,
-                AutoTokenizer,
-                TrainingArguments,
-            )
-            from trl import DPOTrainer  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise RuntimeError(
-                "QLoRA DPO mode requires GPU libraries: "
-                "pip install torch transformers datasets peft trl bitsandbytes accelerate"
-            ) from exc
-
-        if not torch.cuda.is_available():
-            raise RuntimeError("QLoRA DPO mode requires a CUDA GPU (use --mode smoke on CPU).")
-
-        train_cfg = cfg.get("training", {})
-        tokenizer = AutoTokenizer.from_pretrained(str(sft_adapter_dir))
-        if tokenizer.pad_token is None:
-            tokenizer.pad_token = tokenizer.eos_token
-        model = AutoModelForCausalLM.from_pretrained(
-            str(sft_adapter_dir), torch_dtype=torch.bfloat16, device_map="auto"
-        )
-        ds = Dataset.from_list(
-            [{"prompt": r["prompt"], "chosen": r["chosen"], "rejected": r["rejected"]} for r in dpo_rows]
-        )
-        args = TrainingArguments(
-            output_dir=str(out_dir),
-            per_device_train_batch_size=int(train_cfg.get("per_device_train_batch_size", 2)),
-            gradient_accumulation_steps=int(train_cfg.get("gradient_accumulation_steps", 8)),
-            learning_rate=float(train_cfg.get("learning_rate", 5e-6)),
-            num_train_epochs=float(train_cfg.get("num_train_epochs", 2)),
-            bf16=bool(train_cfg.get("bf16", True)),
-            report_to="none",
-        )
-        trainer = DPOTrainer(
-            model=model,
-            ref_model=None,
-            args=args,
-            beta=float(cfg.get("beta", 0.1)),
-            train_dataset=ds,
-            tokenizer=tokenizer,
-            max_length=int(cfg.get("max_length", 2048)),
-            max_prompt_length=int(cfg.get("max_prompt_length", 1024)),
-        )
-        trainer.train()
-        trainer.save_model(str(out_dir))
-
-    chosen_as_sft = [
-        {"messages": [{"role": "assistant", "content": r["chosen"]}], "metadata": r["metadata"]}
-        for r in dpo_rows
-    ]
-    rejected_as_sft = [
-        {"messages": [{"role": "assistant", "content": r["rejected"]}], "metadata": r["metadata"]}
-        for r in dpo_rows
-    ]
-    chosen_metrics = evaluate_sft_guardrails(chosen_as_sft)
-    rejected_metrics = evaluate_sft_guardrails(rejected_as_sft)
-    preference_margin = round(
-        rejected_metrics["hallucination_rate"] - chosen_metrics["hallucination_rate"], 6
-    )
-
     lineage_meta = {
         k: v
         for k, v in {
@@ -335,11 +293,102 @@ def run_dpo_stage(
         }.items()
         if v
     }
-    dpo_metrics = {
-        **chosen_metrics,
-        "rejected_hallucination_rate": rejected_metrics["hallucination_rate"],
-        "preference_safety_margin": preference_margin,
+    run_name = f"dpo-alignment-{mode}"
+    if preprocess_version:
+        run_name = f"{run_name}-{preprocess_version}"
+    wb_tags = ["llm_finetune", "dpo", mode] + ([preprocess_version] if preprocess_version else [])
+    run_params = {
+        "sft_adapter_path": str(sft_adapter_dir),
+        "mode": mode,
+        "beta": cfg.get("beta", 0.1),
+        "dpo_rows": len(dpo_rows),
+        **lineage_meta,
     }
+    wandb_run_id: str | None = None
+    wandb_run_url: str | None = None
+
+    with WandbRunContext(
+        run_name=run_name,
+        job_type="llm_dpo",
+        config=run_params,
+        tags=wb_tags,
+        group=preprocess_version,
+        enabled=(mode != "smoke"),
+    ) as wb:
+        if mode == "qlora":
+            try:
+                import torch  # type: ignore[import-not-found]
+                from datasets import Dataset  # type: ignore[import-not-found]
+                from transformers import (  # type: ignore[import-not-found]
+                    AutoModelForCausalLM,
+                    AutoTokenizer,
+                    TrainingArguments,
+                )
+                from trl import DPOTrainer  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise RuntimeError(
+                    "QLoRA DPO mode requires GPU libraries: "
+                    "pip install torch transformers datasets peft trl bitsandbytes accelerate"
+                ) from exc
+
+            if not torch.cuda.is_available():
+                raise RuntimeError("QLoRA DPO mode requires a CUDA GPU (use --mode smoke on CPU).")
+
+            train_cfg = cfg.get("training", {})
+            tokenizer = AutoTokenizer.from_pretrained(str(sft_adapter_dir))
+            if tokenizer.pad_token is None:
+                tokenizer.pad_token = tokenizer.eos_token
+            model = AutoModelForCausalLM.from_pretrained(
+                str(sft_adapter_dir), torch_dtype=torch.bfloat16, device_map="auto"
+            )
+            ds = Dataset.from_list(
+                [{"prompt": r["prompt"], "chosen": r["chosen"], "rejected": r["rejected"]} for r in dpo_rows]
+            )
+            args = TrainingArguments(
+                output_dir=str(out_dir),
+                per_device_train_batch_size=int(train_cfg.get("per_device_train_batch_size", 2)),
+                gradient_accumulation_steps=int(train_cfg.get("gradient_accumulation_steps", 8)),
+                learning_rate=float(train_cfg.get("learning_rate", 5e-6)),
+                num_train_epochs=float(train_cfg.get("num_train_epochs", 2)),
+                bf16=bool(train_cfg.get("bf16", True)),
+                report_to="none",
+            )
+            trainer = DPOTrainer(
+                model=model,
+                ref_model=None,
+                args=args,
+                beta=float(cfg.get("beta", 0.1)),
+                train_dataset=ds,
+                tokenizer=tokenizer,
+                max_length=int(cfg.get("max_length", 2048)),
+                max_prompt_length=int(cfg.get("max_prompt_length", 1024)),
+            )
+            trainer.train()
+            trainer.save_model(str(out_dir))
+
+        chosen_as_sft = [
+            {"messages": [{"role": "assistant", "content": r["chosen"]}], "metadata": r["metadata"]}
+            for r in dpo_rows
+        ]
+        rejected_as_sft = [
+            {"messages": [{"role": "assistant", "content": r["rejected"]}], "metadata": r["metadata"]}
+            for r in dpo_rows
+        ]
+        chosen_metrics = evaluate_sft_guardrails(chosen_as_sft)
+        rejected_metrics = evaluate_sft_guardrails(rejected_as_sft)
+        preference_margin = round(
+            rejected_metrics["hallucination_rate"] - chosen_metrics["hallucination_rate"], 6
+        )
+
+        dpo_metrics = {
+            **chosen_metrics,
+            "rejected_hallucination_rate": rejected_metrics["hallucination_rate"],
+            "preference_safety_margin": preference_margin,
+        }
+        wb.log_metrics(dpo_metrics)
+        wandb_run_id = wb.run_id
+        wandb_run_url = wb.run_url
+
     manifest = {
         "stage": "dpo",
         "mode": mode,
@@ -359,22 +408,18 @@ def run_dpo_stage(
 
     mlflow_info = None
     if enable_mlflow:
-        run_name = f"dpo-alignment-{mode}"
-        if preprocess_version:
-            run_name = f"{run_name}-{preprocess_version}"
+        mlflow_tags = {"pipeline": "llm_finetune", "stage": "dpo", "mode": mode, **lineage_meta}
+        if wandb_run_id:
+            mlflow_tags["wandb_run_id"] = wandb_run_id
+        if wandb_run_url:
+            mlflow_tags["wandb_run_url"] = wandb_run_url
         mlflow_info = log_run_to_mlflow(
             experiment_key="llm_dpo",
             run_name=run_name,
-            params={
-                "sft_adapter_path": str(sft_adapter_dir),
-                "mode": mode,
-                "beta": cfg.get("beta", 0.1),
-                "dpo_rows": len(dpo_rows),
-                **lineage_meta,
-            },
+            params=run_params,
             metrics=dpo_metrics,
             artifact_paths=[manifest_path, eval_out, Path(dpo_config_path)],
-            tags={"pipeline": "llm_finetune", "stage": "dpo", "mode": mode, **lineage_meta},
+            tags=mlflow_tags,
         )
 
     return {

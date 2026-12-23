@@ -19,6 +19,7 @@ from typing import Any
 from src.data_prep.chunked_io import PipelineStatus
 from src.evaluation.ml_metrics import check_all_quality_gates
 from src.utils.mlflow_config import log_run_to_mlflow
+from src.utils.wandb_tracker import WandbRunContext
 
 
 @dataclass
@@ -38,6 +39,7 @@ class TrainingConfig:
     ])
     skip_quality_gate_check: bool = False
     enable_mlflow: bool = True
+    enable_wandb: bool = True
     metrics_output_path: Path | None = None
     raw_version: str | None = None
     preprocess_version: str | None = None
@@ -128,12 +130,60 @@ def train_single_model(
         # Train
         TrainerClass = _import_trainer(model_name)
         trainer = TrainerClass(schema_path=str(config.schema_path))
-        metrics = trainer.fit(train_records, eval_records)
-        
-        elapsed = round(time.time() - start_time, 1)
+        lineage_meta = {
+            k: v
+            for k, v in {
+                "raw_version": config.raw_version,
+                "preprocess_version": config.preprocess_version,
+                "data_lineage_run_id": config.data_lineage_run_id,
+            }.items()
+            if v
+        }
+        run_name = (
+            f"train-{model_name}-{config.preprocess_version}"
+            if config.preprocess_version
+            else f"train-{model_name}"
+        )
+        run_params = {
+            **getattr(trainer, "default_hyperparameters", {}),
+            "train_rows": len(train_records),
+            "eval_rows": len(eval_records),
+            "schema_version": trainer.registry.schema_version,
+            **lineage_meta,
+        }
+        wb_tags = ["tabular_ml", model_name] + (
+            [config.preprocess_version] if config.preprocess_version else []
+        )
+        wandb_run_id: str | None = None
+        wandb_run_url: str | None = None
+        with WandbRunContext(
+            run_name=run_name,
+            job_type="tabular_ml",
+            config=run_params,
+            tags=wb_tags,
+            group=config.preprocess_version,
+            enabled=config.enable_wandb,
+        ) as wb:
+            if model_name in ("intent_classifier", "channel_selector"):
+                extra_callbacks = wb.get_lightgbm_callbacks()
+            elif model_name == "churn_predictor":
+                extra_callbacks = wb.get_xgboost_callbacks()
+            else:
+                extra_callbacks = []
+
+            if extra_callbacks:
+                metrics = trainer.fit(train_records, eval_records, extra_callbacks=extra_callbacks)
+            else:
+                metrics = trainer.fit(train_records, eval_records)
+
+            elapsed = round(time.time() - start_time, 1)
+            wb.log_metrics({**metrics, "elapsed_seconds": elapsed})
+            wandb_run_id = wb.run_id
+            wandb_run_url = wb.run_url
+
         print(f"  Metrics: {metrics}")
         print(f"  Training time: {elapsed}s")
-        
+
         # Save artifact
         model_dir = config.model_output_dir / model_name
         artifact_path = trainer.save_artifact(model_dir)
@@ -141,34 +191,18 @@ def train_single_model(
 
         mlflow_info: dict[str, str] | None = None
         if config.enable_mlflow:
-            lineage_meta = {
-                k: v
-                for k, v in {
-                    "raw_version": config.raw_version,
-                    "preprocess_version": config.preprocess_version,
-                    "data_lineage_run_id": config.data_lineage_run_id,
-                }.items()
-                if v
-            }
-            run_params = {
-                **getattr(trainer, "default_hyperparameters", {}),
-                "train_rows": len(train_records),
-                "eval_rows": len(eval_records),
-                "schema_version": trainer.registry.schema_version,
-                **lineage_meta,
-            }
-            run_name = (
-                f"train-{model_name}-{config.preprocess_version}"
-                if config.preprocess_version
-                else f"train-{model_name}"
-            )
+            mlflow_tags = {"pipeline": "tabular_ml", "model_name": model_name, **lineage_meta}
+            if wandb_run_id:
+                mlflow_tags["wandb_run_id"] = wandb_run_id
+            if wandb_run_url:
+                mlflow_tags["wandb_run_url"] = wandb_run_url
             mlflow_info = log_run_to_mlflow(
                 experiment_key=model_name,
                 run_name=run_name,
                 params=run_params,
                 metrics={**metrics, "elapsed_seconds": elapsed},
                 artifact_paths=[model_dir, config.schema_path],
-                tags={"pipeline": "tabular_ml", "model_name": model_name, **lineage_meta},
+                tags=mlflow_tags,
             )
             print(f"  MLflow ({mlflow_info['mode']}): run_id={mlflow_info['run_id']}")
 
@@ -183,6 +217,10 @@ def train_single_model(
         }
         if mlflow_info is not None:
             result["mlflow"] = mlflow_info
+        if wandb_run_id:
+            result["wandb_run_id"] = wandb_run_id
+        if wandb_run_url:
+            result["wandb_run_url"] = wandb_run_url
 
         if pipeline_status:
             stage_payload = {k: v for k, v in result.items() if k != "status"}
