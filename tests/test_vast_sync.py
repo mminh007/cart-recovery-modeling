@@ -1,0 +1,344 @@
+"""Unit tests for vast.ai MLOps bootstrap script and bidirectional state sync."""
+
+from __future__ import annotations
+
+import io
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from scripts.vast_sync import (
+    VastSyncConfig,
+    backup_local_state,
+    pull_from_vast,
+    push_to_vast,
+)
+
+
+def _build_fake_remote_tar_bytes(extra_files: dict[str, bytes] | None = None) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        files = {
+            ".sync_tmp/airflow_pg.sql": b"-- PostgreSQL dump\nSELECT 1;\n",
+            "mlruns/mlflow.db": b"SQLITE_V1_AND_V2",
+            "mlartifacts/1/meta.json": b'{"ok": true}',
+            "airflow_logs/dag_id=cart_abandon_ml_training/run.log": b"task succeeded",
+            "data/processed/Abadon_data_preprocess_v1/lineage_manifest.json": (
+                b'{"preprocess_version": "Abadon_data_preprocess_v1"}'
+            ),
+        }
+        if extra_files:
+            files.update(extra_files)
+        for rel, data in files.items():
+            info = tarfile.TarInfo(name=rel)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def test_vast_sync_backs_up_local_state_and_aborts_on_corrupt_stream(tmp_path: Path) -> None:
+    (tmp_path / "mlruns").mkdir()
+    (tmp_path / "mlruns" / "mlflow.db").write_bytes(b"ORIGINAL_LOCAL_DB")
+
+    def _corrupt_runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if cmd[0] == "ssh":
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"NOT_A_VALID_TAR_GZ", stderr=b"")
+        return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"docker not running")
+
+    cfg = VastSyncConfig(host="root@1.2.3.4", port=41234, local_dir=tmp_path, docker_restore=False)
+    with pytest.raises(RuntimeError, match="archive"):
+        pull_from_vast(cfg, run_cmd=_corrupt_runner)
+
+    # Original local DB must remain untouched AND backed up!
+    assert (tmp_path / "mlruns" / "mlflow.db").read_bytes() == b"ORIGINAL_LOCAL_DB"
+    backups = list((tmp_path / ".backups").glob("local_before_pull_*"))
+    assert len(backups) == 1
+    assert (backups[0] / "mlruns" / "mlflow.db").read_bytes() == b"ORIGINAL_LOCAL_DB"
+
+
+def test_vast_sync_aborts_on_truncated_gzip_stream(tmp_path: Path) -> None:
+    (tmp_path / "mlruns").mkdir()
+    (tmp_path / "mlruns" / "mlflow.db").write_bytes(b"ORIGINAL_LOCAL_DB")
+    truncated = _build_fake_remote_tar_bytes()[:40]
+
+    def _truncated_runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if cmd[0] == "ssh":
+            return subprocess.CompletedProcess(cmd, 0, stdout=truncated, stderr=b"")
+        return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"docker not running")
+
+    cfg = VastSyncConfig(host="root@1.2.3.4", port=41234, local_dir=tmp_path, docker_restore=False)
+    with pytest.raises(RuntimeError, match="archive"):
+        pull_from_vast(cfg, run_cmd=_truncated_runner)
+
+    assert (tmp_path / "mlruns" / "mlflow.db").read_bytes() == b"ORIGINAL_LOCAL_DB"
+    backups = list((tmp_path / ".backups").glob("local_before_pull_*"))
+    assert len(backups) == 1
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "../../evil.txt",
+        "/etc/passwd",
+        r"..\..\evil.txt",
+        "C:/Windows/System32/evil.txt",
+    ],
+)
+def test_vast_sync_rejects_tar_slip_paths_and_extracts_nothing(
+    tmp_path: Path,
+    bad_name: str,
+) -> None:
+    (tmp_path / "mlruns").mkdir()
+    (tmp_path / "mlruns" / "mlflow.db").write_bytes(b"KEEP_ME")
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        safe_data = b"NEW_DB"
+        safe_info = tarfile.TarInfo(name="mlruns/mlflow.db")
+        safe_info.size = len(safe_data)
+        tf.addfile(safe_info, io.BytesIO(safe_data))
+
+        bad_data = b"PWNED"
+        bad_info = tarfile.TarInfo(name=bad_name)
+        bad_info.size = len(bad_data)
+        tf.addfile(bad_info, io.BytesIO(bad_data))
+    malicious_bytes = buf.getvalue()
+
+    def _runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if cmd[0] == "ssh":
+            return subprocess.CompletedProcess(cmd, 0, stdout=malicious_bytes, stderr=b"")
+        return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"docker not running")
+
+    cfg = VastSyncConfig(host="root@1.2.3.4", port=41234, local_dir=tmp_path, docker_restore=False)
+    with pytest.raises((ValueError, RuntimeError)):
+        pull_from_vast(cfg, run_cmd=_runner)
+
+    # Nothing extracted: original DB stays intact and sibling evil.txt is absent
+    assert (tmp_path / "mlruns" / "mlflow.db").read_bytes() == b"KEEP_ME"
+    assert not (tmp_path.parent / "evil.txt").exists()
+    assert not (tmp_path / "evil.txt").exists()
+
+
+@pytest.mark.parametrize("link_type", [tarfile.SYMTYPE, tarfile.LNKTYPE])
+def test_vast_sync_rejects_symlinks_and_hardlinks(tmp_path: Path, link_type: bytes) -> None:
+    (tmp_path / "mlruns").mkdir()
+    (tmp_path / "mlruns" / "mlflow.db").write_bytes(b"KEEP_ME")
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        link_info = tarfile.TarInfo(name="mlruns/link_escape")
+        link_info.type = link_type
+        link_info.linkname = "/etc/passwd"
+        tf.addfile(link_info)
+    tar_bytes = buf.getvalue()
+
+    def _runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if cmd[0] == "ssh":
+            return subprocess.CompletedProcess(cmd, 0, stdout=tar_bytes, stderr=b"")
+        return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"")
+
+    cfg = VastSyncConfig(host="root@1.2.3.4", port=41234, local_dir=tmp_path, docker_restore=False)
+    with pytest.raises((ValueError, RuntimeError)):
+        pull_from_vast(cfg, run_cmd=_runner)
+
+    assert (tmp_path / "mlruns" / "mlflow.db").read_bytes() == b"KEEP_ME"
+    assert not (tmp_path / "mlruns" / "link_escape").exists()
+
+
+def test_vast_sync_pull_extracts_mlflow_logs_and_lineage(tmp_path: Path) -> None:
+    tar_bytes = _build_fake_remote_tar_bytes()
+
+    def _ok_runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if cmd[0] == "ssh":
+            return subprocess.CompletedProcess(cmd, 0, stdout=tar_bytes, stderr=b"")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    cfg = VastSyncConfig(host="root@1.2.3.4", port=41234, local_dir=tmp_path, docker_restore=False)
+    res = pull_from_vast(cfg, run_cmd=_ok_runner)
+    assert res["status"] == "pulled"
+    assert (tmp_path / "mlruns" / "mlflow.db").read_bytes() == b"SQLITE_V1_AND_V2"
+    assert (tmp_path / "airflow_logs" / "dag_id=cart_abandon_ml_training" / "run.log").exists()
+    assert (
+        tmp_path / "data" / "processed" / "Abadon_data_preprocess_v1" / "lineage_manifest.json"
+    ).exists()
+
+
+def test_vast_sync_pull_with_docker_restore_runs_psql_cleans_tmp_and_restarts(
+    tmp_path: Path,
+) -> None:
+    tar_bytes = _build_fake_remote_tar_bytes()
+    recorded: list[tuple[list[str], object]] = []
+
+    def _runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        recorded.append((cmd, kwargs.get("input")))
+        if cmd[0] == "ssh":
+            return subprocess.CompletedProcess(cmd, 0, stdout=tar_bytes, stderr=b"")
+        if "pg_dump" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"-- old dump\n", stderr=b"")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    cfg = VastSyncConfig(host="root@1.2.3.4", port=41234, local_dir=tmp_path, docker_restore=True)
+    res = pull_from_vast(cfg, run_cmd=_runner)
+
+    assert res["status"] == "pulled"
+    assert res["pg_restored"] is True
+    assert res["docker_restarted"] is True
+    assert not (tmp_path / ".sync_tmp").exists()
+
+    psql_calls = [c for c in recorded if "psql" in c[0]]
+    assert len(psql_calls) == 1
+    assert psql_calls[0][1] == b"-- PostgreSQL dump\nSELECT 1;\n"
+
+    restart_calls = [c for c in recorded if "restart" in c[0]]
+    assert len(restart_calls) == 1
+    assert "mlflow" in restart_calls[0][0]
+    assert "airflow" in restart_calls[0][0]
+
+
+def test_vast_sync_pull_handles_ssh_failure_and_keeps_local_backup(tmp_path: Path) -> None:
+    (tmp_path / "mlruns").mkdir()
+    (tmp_path / "mlruns" / "mlflow.db").write_bytes(b"SAFE_LOCAL_DB")
+
+    def _fail_ssh(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if cmd[0] == "ssh":
+            return subprocess.CompletedProcess(cmd, 255, stdout=b"", stderr=b"Connection reset")
+        return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"no docker")
+
+    cfg = VastSyncConfig(
+        host="root@1.2.3.4",
+        port=41234,
+        remote_dir="/workspace/my repo/fine-tuning",
+        local_dir=tmp_path,
+        ssh_key="~/.ssh/vast_key",
+        docker_restore=False,
+    )
+    with pytest.raises(RuntimeError, match="SSH pull failed"):
+        pull_from_vast(cfg, run_cmd=_fail_ssh)
+
+    assert (tmp_path / "mlruns" / "mlflow.db").read_bytes() == b"SAFE_LOCAL_DB"
+    backups = list((tmp_path / ".backups").glob("local_before_pull_*"))
+    assert len(backups) == 1
+    assert (backups[0] / "mlruns" / "mlflow.db").read_bytes() == b"SAFE_LOCAL_DB"
+
+
+def test_backup_local_state_snapshots_db_lineage_and_pg_dump(tmp_path: Path) -> None:
+    (tmp_path / "mlruns").mkdir()
+    (tmp_path / "mlruns" / "mlflow.db").write_bytes(b"LOCAL_DB")
+    manifest_dir = tmp_path / "data" / "processed" / "Abadon_data_preprocess_v2"
+    manifest_dir.mkdir(parents=True)
+    (manifest_dir / "lineage_manifest.json").write_text('{"v": 2}', encoding="utf-8")
+
+    def _runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if "pg_dump" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"-- pg backup", stderr=b"")
+        return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"")
+
+    backup_dir = backup_local_state(tmp_path, run_cmd=_runner)
+    assert backup_dir.exists()
+    assert backup_dir.name.startswith("local_before_pull_")
+    assert (backup_dir / "mlruns" / "mlflow.db").read_bytes() == b"LOCAL_DB"
+    assert (
+        backup_dir / "data" / "processed" / "Abadon_data_preprocess_v2" / "lineage_manifest.json"
+    ).read_text(encoding="utf-8") == '{"v": 2}'
+    assert (backup_dir / "airflow_pg.sql").read_bytes() == b"-- pg backup"
+
+
+def test_push_to_vast_streams_valid_tar_with_mlflow_and_lineage(tmp_path: Path) -> None:
+    (tmp_path / "mlruns").mkdir()
+    (tmp_path / "mlruns" / "mlflow.db").write_bytes(b"PUSHED_SQLITE")
+    (tmp_path / "mlartifacts" / "1").mkdir(parents=True)
+    (tmp_path / "mlartifacts" / "1" / "meta.json").write_text('{"pushed": true}', encoding="utf-8")
+    manifest_dir = tmp_path / "data" / "processed" / "Abadon_data_preprocess_v1"
+    manifest_dir.mkdir(parents=True)
+    (manifest_dir / "lineage_manifest.json").write_text('{"version": "v1"}', encoding="utf-8")
+
+    captured: dict[str, object] = {}
+
+    def _runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if cmd[0] == "ssh":
+            captured["cmd"] = cmd
+            captured["input"] = kwargs.get("input")
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+        if "pg_dump" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"-- pg push dump\n", stderr=b"")
+        return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"")
+
+    cfg = VastSyncConfig(
+        host="root@1.2.3.4",
+        port=41234,
+        remote_dir="/workspace/fine-tuning",
+        local_dir=tmp_path,
+        ssh_key="C:/keys/id_ed25519",
+    )
+    res = push_to_vast(cfg, run_cmd=_runner)
+
+    assert res["status"] == "pushed"
+    ssh_cmd = captured["cmd"]
+    assert isinstance(ssh_cmd, list)
+    assert ssh_cmd[:5] == ["ssh", "-p", "41234", "-i", "C:/keys/id_ed25519"]
+    assert "root@1.2.3.4" in ssh_cmd
+    assert "mkdir -p /workspace/fine-tuning && tar xzf - -C /workspace/fine-tuning" in ssh_cmd[-1]
+
+    payload = captured["input"]
+    assert isinstance(payload, bytes)
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as tf:
+        names = set(tf.getnames())
+        assert "mlruns/mlflow.db" in names
+        assert "mlartifacts/1/meta.json" in names
+        assert "data/processed/Abadon_data_preprocess_v1/lineage_manifest.json" in names
+        assert ".sync_tmp/airflow_pg.sql" in names
+        extracted_db = tf.extractfile("mlruns/mlflow.db")
+        assert extracted_db is not None
+        assert extracted_db.read() == b"PUSHED_SQLITE"
+
+
+def test_vast_sync_cli_help() -> None:
+    res = subprocess.run(
+        [sys.executable, "scripts/vast_sync.py", "--help"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "pull" in res.stdout
+    assert "push" in res.stdout
+
+
+def test_vast_mlops_up_script_binds_localhost_and_serves_artifacts() -> None:
+    raw = Path("scripts/vast_mlops_up.sh").read_bytes()
+    assert b"\r\n" not in raw, "vast_mlops_up.sh must use LF line endings"
+    script = raw.decode("utf-8")
+    assert "--serve-artifacts" in script
+    assert "127.0.0.1" in script
+    assert "8081" in script
+    assert "5000" in script
+    assert "5432" in script
+    assert "REPO_DIR" in script
+    assert "apache-airflow==2.8.1" in script
+    assert "-L ${AIRFLOW_PORT}:127.0.0.1:${AIRFLOW_PORT}" in script
+    assert "-L ${MLFLOW_PORT}:127.0.0.1:${MLFLOW_PORT}" in script
+
+
+def test_docker_compose_and_gitignore_align_with_vast_sync() -> None:
+    compose = Path("docker-compose.yml").read_text(encoding="utf-8")
+    assert "./airflow_logs:/opt/airflow/logs" in compose
+    for env_key in (
+        "REES46_ENGINE",
+        "DUCKDB_MEMORY_LIMIT",
+        "WANDB_API_KEY",
+        "WANDB_PROJECT",
+        "WANDB_ENTITY",
+        "HF_TOKEN",
+        "HF_MODEL_REPO_ID",
+        "HF_DATASET_REPO_ID",
+        "HF_PRIVATE",
+        "KAGGLE_USERNAME",
+        "KAGGLE_KEY",
+    ):
+        assert env_key in compose
+
+    gitignore = Path(".gitignore").read_text(encoding="utf-8")
+    for entry in (".backups/", "airflow_logs/", ".airflow_home/", ".sync_tmp/"):
+        assert entry in gitignore

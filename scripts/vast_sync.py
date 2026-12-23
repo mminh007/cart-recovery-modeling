@@ -1,0 +1,538 @@
+"""Bidirectional Windows <-> vast.ai MLOps state sync (stdlib-only + SSH + Docker Compose).
+
+Pulls and pushes:
+- ``mlruns/`` (portable SQLite DB + metadata using ``mlflow-artifacts:/`` URIs)
+- ``mlartifacts/``
+- ``airflow_logs/`` (on pull)
+- ``data/processed/*/lineage_manifest.json`` (plus optional parquet & models)
+- PostgreSQL Airflow metadata dump (``.sync_tmp/airflow_pg.sql``)
+
+Safety guarantees on ``pull``:
+1. Always snapshots local state into ``.backups/local_before_pull_<timestamp>/`` first.
+2. Downloads the remote ``.tar.gz`` stream into a temporary staging file.
+3. Validates full gzip/tar integrity and rejects tar-slip paths (``..``, leading ``/`` or ``\\``,
+   Windows drive letters), symlinks, hardlinks, and special files BEFORE extracting anything.
+4. Copies validated files into ``local_dir`` only after staging extraction succeeds completely.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import shlex
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import zlib
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any, Callable
+
+RunCmdFn = Callable[..., subprocess.CompletedProcess[bytes]]
+
+_EXTRACT_CHUNK_BYTES = 64 * 1024
+
+
+@dataclass(frozen=True)
+class VastSyncConfig:
+    """Configuration for pulling or pushing MLOps state with a vast.ai host."""
+
+    host: str
+    port: int = 22
+    remote_dir: str = "/workspace/fine-tuning"
+    local_dir: Path = Path(".")
+    ssh_key: str | None = None
+    include_parquet: bool = False
+    include_models: bool = False
+    docker_restore: bool = True
+
+
+def _default_run_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(cmd, check=False, **kwargs)
+
+
+def _decode_stderr(stderr: bytes | str | None) -> str:
+    if stderr is None:
+        return ""
+    if isinstance(stderr, bytes):
+        return stderr.decode("utf-8", errors="replace").strip()
+    return str(stderr).strip()
+
+
+def _build_ssh_base_cmd(cfg: VastSyncConfig) -> list[str]:
+    cmd = ["ssh", "-p", str(cfg.port)]
+    if cfg.ssh_key:
+        cmd.extend(["-i", str(cfg.ssh_key)])
+    cmd.append(cfg.host)
+    return cmd
+
+
+def _validate_tar_member(member: tarfile.TarInfo) -> None:
+    """Reject unsafe archive entries (tar-slip, absolute paths, links, special files)."""
+    if member.issym() or member.islnk():
+        raise RuntimeError(f"Unsafe archive entry (symlink/hardlink rejected): {member.name}")
+    if not (member.isfile() or member.isdir()):
+        raise RuntimeError(f"Unsafe archive entry (unsupported file type): {member.name}")
+
+    name = member.name
+    if not name or "\x00" in name:
+        raise RuntimeError(f"Unsafe archive member path: {name!r}")
+
+    if name.startswith(("/", "\\")):
+        raise RuntimeError(f"Unsafe archive member path (absolute path rejected): {name}")
+    if PurePosixPath(name).is_absolute() or PureWindowsPath(name).is_absolute():
+        raise RuntimeError(f"Unsafe archive member path (absolute path rejected): {name}")
+    if len(name) >= 2 and name[1] == ":" and name[0].isalpha():
+        raise RuntimeError(f"Unsafe archive member path (drive path rejected): {name}")
+
+    parts = name.replace("\\", "/").split("/")
+    if any(part == ".." for part in parts):
+        raise RuntimeError(f"Unsafe archive member path (tar-slip detected): {name}")
+
+
+def _extract_validated_tar_to_staging(archive_path: Path, staging_dir: Path) -> list[str]:
+    """Validate gzip/tar integrity and safety of all entries before extracting to staging."""
+    staging_root = staging_dir.resolve()
+    extracted_paths: list[str] = []
+
+    try:
+        with tarfile.open(archive_path, mode="r:gz") as tf:
+            members = tf.getmembers()
+            for member in members:
+                _validate_tar_member(member)
+
+            # First pass: verify every member payload is fully readable without truncation/CRC error.
+            for member in members:
+                if member.isfile():
+                    stream = tf.extractfile(member)
+                    if stream is None:
+                        raise RuntimeError(
+                            f"Corrupted archive: unable to read member {member.name}"
+                        )
+                    with stream:
+                        while stream.read(_EXTRACT_CHUNK_BYTES):
+                            pass
+
+            # Second pass: materialize regular files and directories under staging_root.
+            for member in members:
+                normalized_rel = member.name.replace("\\", "/")
+                while normalized_rel.startswith("./"):
+                    normalized_rel = normalized_rel[2:]
+                if normalized_rel in ("", "."):
+                    continue
+                rel_posix = PurePosixPath(normalized_rel)
+                target = (staging_root / Path(*rel_posix.parts)).resolve()
+                if not target.is_relative_to(staging_root):
+                    raise RuntimeError(
+                        f"Unsafe archive member path (escapes staging root): {member.name}"
+                    )
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+
+                target.parent.mkdir(parents=True, exist_ok=True)
+                stream = tf.extractfile(member)
+                if stream is None:
+                    raise RuntimeError(f"Corrupted archive: unable to extract {member.name}")
+                with stream, target.open("wb") as out_f:
+                    shutil.copyfileobj(stream, out_f)
+                extracted_paths.append(rel_posix.as_posix())
+    except (tarfile.TarError, EOFError, OSError, zlib.error) as exc:
+        raise RuntimeError(f"Invalid or corrupted tar.gz archive: {exc}") from exc
+
+    return sorted(extracted_paths)
+
+
+def _copy_staging_into_local(staging_dir: Path, local_dir: Path, rel_paths: list[str]) -> None:
+    local_root = local_dir.resolve()
+    for rel_str in rel_paths:
+        rel_posix = PurePosixPath(rel_str)
+        src = staging_dir / Path(*rel_posix.parts)
+        dst = (local_root / Path(*rel_posix.parts)).resolve()
+        if not dst.is_relative_to(local_root):
+            raise RuntimeError(f"Unsafe destination path (escapes local_dir): {rel_str}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+
+def backup_local_state(
+    local_dir: Path,
+    backup_root: Path | None = None,
+    run_cmd: Callable[..., Any] | None = None,
+) -> Path:
+    """Snapshot local MLflow DB, lineage manifests, and best-effort Postgres dump."""
+    local_path = Path(local_dir)
+    root = Path(backup_root) if backup_root is not None else local_path / ".backups"
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    backup_dir = root / f"local_before_pull_{timestamp}"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+
+    # Snapshot local MLflow SQLite DB (and WAL/SHM sidecars if present)
+    for db_name in ("mlflow.db", "mlflow.db-wal", "mlflow.db-shm"):
+        db_src = local_path / "mlruns" / db_name
+        if db_src.is_file():
+            db_dst = backup_dir / "mlruns" / db_name
+            db_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(db_src, db_dst)
+
+    # Snapshot lineage manifests across all processed versions
+    processed_dir = local_path / "data" / "processed"
+    if processed_dir.is_dir():
+        for manifest in sorted(processed_dir.glob("*/lineage_manifest.json")):
+            rel = manifest.relative_to(local_path)
+            dst = backup_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(manifest, dst)
+
+    # Best-effort PostgreSQL dump if Docker Compose Postgres service is running
+    runner = run_cmd or _default_run_cmd
+    try:
+        dump_res = runner(
+            ["docker", "compose", "exec", "-T", "postgres", "pg_dump", "-U", "airflow", "airflow"],
+            cwd=str(local_path),
+            capture_output=True,
+        )
+        if dump_res.returncode == 0 and isinstance(dump_res.stdout, bytes) and dump_res.stdout:
+            (backup_dir / "airflow_pg.sql").write_bytes(dump_res.stdout)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    return backup_dir
+
+
+def _build_remote_pull_command(cfg: VastSyncConfig) -> str:
+    quoted_remote = shlex.quote(cfg.remote_dir)
+    lines = [
+        f"cd {quoted_remote}",
+        "trap 'rm -rf .sync_tmp' EXIT",
+        "mkdir -p .sync_tmp",
+        (
+            "PGPASSWORD=\"${POSTGRES_PASSWORD:-airflow}\" "
+            "pg_dump -U \"${POSTGRES_USER:-airflow}\" -h 127.0.0.1 "
+            "\"${POSTGRES_DB:-airflow}\" > .sync_tmp/airflow_pg.sql 2>/dev/null "
+            "|| rm -f .sync_tmp/airflow_pg.sql"
+        ),
+        "ITEMS=()",
+        "for p in mlruns mlartifacts airflow_logs .sync_tmp/airflow_pg.sql; do",
+        '  [ -e "$p" ] && ITEMS+=("$p")',
+        "done",
+        "for p in data/processed/*/lineage_manifest.json; do",
+        '  [ -f "$p" ] && ITEMS+=("$p")',
+        "done",
+    ]
+    if cfg.include_parquet:
+        lines.extend(
+            [
+                "for p in data/processed/Abadon_data_preprocess_*/*.parquet; do",
+                '  [ -f "$p" ] && ITEMS+=("$p")',
+                "done",
+            ]
+        )
+    if cfg.include_models:
+        lines.append('[ -d models ] && ITEMS+=("models")')
+    lines.extend(
+        [
+            'if [ "${#ITEMS[@]}" -eq 0 ]; then echo "No state files to pull" >&2; exit 1; fi',
+            'tar czf - "${ITEMS[@]}"',
+        ]
+    )
+    return " ; ".join(lines)
+
+
+def pull_from_vast(
+    cfg: VastSyncConfig,
+    run_cmd: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Pull MLOps state from vast.ai into ``cfg.local_dir`` safely with pre-pull backup."""
+    local_dir = Path(cfg.local_dir)
+    local_dir.mkdir(parents=True, exist_ok=True)
+    runner = run_cmd or _default_run_cmd
+
+    # Step 1: Always back up local state BEFORE attempting any remote download or mutation.
+    backup_dir = backup_local_state(local_dir, run_cmd=runner)
+
+    # Step 2: Stream remote .tar.gz archive over SSH.
+    ssh_cmd = [*_build_ssh_base_cmd(cfg), _build_remote_pull_command(cfg)]
+    ssh_res = runner(ssh_cmd, capture_output=True)
+    if ssh_res.returncode != 0:
+        raise RuntimeError(
+            f"SSH pull failed (exit {ssh_res.returncode}): {_decode_stderr(ssh_res.stderr)}"
+        )
+
+    payload = ssh_res.stdout
+    if not isinstance(payload, (bytes, bytearray)) or len(payload) == 0:
+        raise RuntimeError("SSH pull returned an empty archive stream")
+
+    # Step 3: Stage, validate integrity & paths, and extract into an isolated temp directory.
+    with tempfile.TemporaryDirectory(prefix="vast_sync_pull_") as tmp_root:
+        tmp_path = Path(tmp_root)
+        archive_path = tmp_path / "remote_state.tar.gz"
+        staging_dir = tmp_path / "extracted"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        archive_path.write_bytes(bytes(payload))
+
+        extracted_files = _extract_validated_tar_to_staging(archive_path, staging_dir)
+
+        # Step 4: Promote validated files into local_dir only after staging succeeds.
+        _copy_staging_into_local(staging_dir, local_dir, extracted_files)
+
+    # Step 5: Optionally restore Postgres dump and restart MLflow/Airflow containers.
+    pg_restored = False
+    docker_restarted = False
+    if cfg.docker_restore:
+        sync_tmp_dir = local_dir / ".sync_tmp"
+        sql_dump_path = sync_tmp_dir / "airflow_pg.sql"
+        try:
+            if sql_dump_path.is_file():
+                psql_res = runner(
+                    [
+                        "docker",
+                        "compose",
+                        "exec",
+                        "-T",
+                        "postgres",
+                        "psql",
+                        "-U",
+                        "airflow",
+                        "-d",
+                        "airflow",
+                    ],
+                    input=sql_dump_path.read_bytes(),
+                    cwd=str(local_dir),
+                    capture_output=True,
+                )
+                if psql_res.returncode != 0:
+                    raise RuntimeError(
+                        f"Postgres restore failed (exit {psql_res.returncode}): "
+                        f"{_decode_stderr(psql_res.stderr)}"
+                    )
+                pg_restored = True
+        finally:
+            if sync_tmp_dir.exists():
+                shutil.rmtree(sync_tmp_dir)
+
+        restart_res = runner(
+            ["docker", "compose", "restart", "mlflow", "airflow"],
+            cwd=str(local_dir),
+            capture_output=True,
+        )
+        if restart_res.returncode != 0:
+            raise RuntimeError(
+                f"Docker service restart failed (exit {restart_res.returncode}): "
+                f"{_decode_stderr(restart_res.stderr)}"
+            )
+        docker_restarted = True
+
+    return {
+        "status": "pulled",
+        "host": cfg.host,
+        "port": cfg.port,
+        "remote_dir": cfg.remote_dir,
+        "backup_dir": str(backup_dir),
+        "extracted_files": extracted_files,
+        "file_count": len(extracted_files),
+        "pg_restored": pg_restored,
+        "docker_restarted": docker_restarted,
+    }
+
+
+def _collect_push_files(
+    local_dir: Path,
+    include_parquet: bool,
+    include_models: bool,
+) -> list[Path]:
+    files: list[Path] = []
+    for folder_name in ("mlruns", "mlartifacts"):
+        folder = local_dir / folder_name
+        if folder.is_dir():
+            for path in sorted(folder.rglob("*")):
+                if path.is_file():
+                    files.append(path)
+
+    processed_dir = local_dir / "data" / "processed"
+    if processed_dir.is_dir():
+        files.extend(sorted(p for p in processed_dir.glob("*/lineage_manifest.json") if p.is_file()))
+        if include_parquet:
+            files.extend(sorted(p for p in processed_dir.glob("*/*.parquet") if p.is_file()))
+
+    if include_models:
+        models_dir = local_dir / "models"
+        if models_dir.is_dir():
+            files.extend(sorted(p for p in models_dir.rglob("*") if p.is_file()))
+
+    # Deduplicate while preserving deterministic order
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for path in files:
+        resolved = path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append(path)
+    return unique
+
+
+def _build_push_bundle(
+    local_dir: Path,
+    include_parquet: bool,
+    include_models: bool,
+    run_cmd: Callable[..., Any],
+) -> tuple[bytes, list[str]]:
+    local_files = _collect_push_files(local_dir, include_parquet, include_models)
+    included: list[str] = []
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for file_path in local_files:
+            arcname = file_path.relative_to(local_dir).as_posix()
+            tf.add(file_path, arcname=arcname, recursive=False)
+            included.append(arcname)
+
+        # Best-effort local PostgreSQL dump
+        try:
+            dump_res = run_cmd(
+                [
+                    "docker",
+                    "compose",
+                    "exec",
+                    "-T",
+                    "postgres",
+                    "pg_dump",
+                    "-U",
+                    "airflow",
+                    "airflow",
+                ],
+                cwd=str(local_dir),
+                capture_output=True,
+            )
+            if dump_res.returncode == 0 and isinstance(dump_res.stdout, bytes) and dump_res.stdout:
+                dump_bytes = dump_res.stdout
+                info = tarfile.TarInfo(name=".sync_tmp/airflow_pg.sql")
+                info.size = len(dump_bytes)
+                tf.addfile(info, io.BytesIO(dump_bytes))
+                included.append(".sync_tmp/airflow_pg.sql")
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return buf.getvalue(), sorted(included)
+
+
+def push_to_vast(
+    cfg: VastSyncConfig,
+    run_cmd: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Bundle local MLOps state as ``.tar.gz`` and stream it to vast.ai over SSH."""
+    local_dir = Path(cfg.local_dir)
+    runner = run_cmd or _default_run_cmd
+
+    archive_bytes, included_files = _build_push_bundle(
+        local_dir=local_dir,
+        include_parquet=cfg.include_parquet,
+        include_models=cfg.include_models,
+        run_cmd=runner,
+    )
+
+    quoted_remote = shlex.quote(cfg.remote_dir)
+    remote_cmd = f"mkdir -p {quoted_remote} && tar xzf - -C {quoted_remote}"
+    ssh_cmd = [*_build_ssh_base_cmd(cfg), remote_cmd]
+    ssh_res = runner(ssh_cmd, input=archive_bytes, capture_output=True)
+    if ssh_res.returncode != 0:
+        raise RuntimeError(
+            f"SSH push failed (exit {ssh_res.returncode}): {_decode_stderr(ssh_res.stderr)}"
+        )
+
+    return {
+        "status": "pushed",
+        "host": cfg.host,
+        "port": cfg.port,
+        "remote_dir": cfg.remote_dir,
+        "included_files": included_files,
+        "file_count": len(included_files),
+        "archive_bytes": len(archive_bytes),
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Bidirectional MLOps state sync between Windows Docker and vast.ai over SSH."
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    pull_parser = subparsers.add_parser("pull", help="Pull MLOps state from vast.ai to local.")
+    pull_parser.add_argument("--host", required=True, help="SSH host (e.g. root@1.2.3.4).")
+    pull_parser.add_argument("--port", type=int, default=22, help="SSH port.")
+    pull_parser.add_argument(
+        "--remote-dir",
+        default="/workspace/fine-tuning",
+        help="Remote repository path on vast.ai.",
+    )
+    pull_parser.add_argument("--local-dir", type=Path, default=Path("."), help="Local repo root.")
+    pull_parser.add_argument("--ssh-key", default=None, help="Optional SSH private key path.")
+    pull_parser.add_argument(
+        "--include-parquet",
+        action="store_true",
+        help="Also pull processed parquet files under Abadon_data_preprocess_*.",
+    )
+    pull_parser.add_argument(
+        "--include-models",
+        action="store_true",
+        help="Also pull trained model artifacts under models/.",
+    )
+    pull_parser.add_argument(
+        "--no-docker-restore",
+        action="store_true",
+        help="Skip local Docker Postgres restore and service restarts after extraction.",
+    )
+
+    push_parser = subparsers.add_parser("push", help="Push local MLOps state to vast.ai.")
+    push_parser.add_argument("--host", required=True, help="SSH host (e.g. root@1.2.3.4).")
+    push_parser.add_argument("--port", type=int, default=22, help="SSH port.")
+    push_parser.add_argument(
+        "--remote-dir",
+        default="/workspace/fine-tuning",
+        help="Remote repository path on vast.ai.",
+    )
+    push_parser.add_argument("--local-dir", type=Path, default=Path("."), help="Local repo root.")
+    push_parser.add_argument("--ssh-key", default=None, help="Optional SSH private key path.")
+    push_parser.add_argument(
+        "--include-parquet",
+        action="store_true",
+        help="Also push processed parquet files under data/processed/*.",
+    )
+    push_parser.add_argument(
+        "--include-models",
+        action="store_true",
+        help="Also push trained model artifacts under models/.",
+    )
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    cfg = VastSyncConfig(
+        host=args.host,
+        port=args.port,
+        remote_dir=args.remote_dir,
+        local_dir=args.local_dir,
+        ssh_key=args.ssh_key,
+        include_parquet=args.include_parquet,
+        include_models=args.include_models,
+        docker_restore=not getattr(args, "no_docker_restore", False),
+    )
+
+    if args.command == "pull":
+        result = pull_from_vast(cfg)
+    else:
+        result = push_to_vast(cfg)
+
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

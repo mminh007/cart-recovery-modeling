@@ -42,6 +42,10 @@ build/
 mlruns/
 mlartifacts/
 airflow_home/
+.airflow_home/
+airflow_logs/
+.backups/
+.sync_tmp/
 wandb/
 unsloth_compiled_cache/
 huggingface_cache/

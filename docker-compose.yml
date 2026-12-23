@@ -53,6 +53,17 @@ services:
       USE_SYNTHETIC_DEMO: ${USE_SYNTHETIC_DEMO:-true}
       AUTO_TRIGGER_TRAINING: ${AUTO_TRIGGER_TRAINING:-true}
       LLM_EXECUTION_MODE: ${LLM_EXECUTION_MODE:-smoke}
+      REES46_ENGINE: ${REES46_ENGINE:-auto}
+      DUCKDB_MEMORY_LIMIT: ${DUCKDB_MEMORY_LIMIT:-8GB}
+      WANDB_API_KEY: ${WANDB_API_KEY:-}
+      WANDB_PROJECT: ${WANDB_PROJECT:-cart-abandonment-ai}
+      WANDB_ENTITY: ${WANDB_ENTITY:-}
+      HF_TOKEN: ${HF_TOKEN:-}
+      HF_MODEL_REPO_ID: ${HF_MODEL_REPO_ID:-}
+      HF_DATASET_REPO_ID: ${HF_DATASET_REPO_ID:-}
+      HF_PRIVATE: ${HF_PRIVATE:-true}
+      KAGGLE_USERNAME: ${KAGGLE_USERNAME:-}
+      KAGGLE_KEY: ${KAGGLE_KEY:-}
     volumes:
       - ./dags:/opt/airflow/dags
       - ./src:/opt/airflow/repo/src
@@ -60,6 +71,7 @@ services:
       - ./scripts:/opt/airflow/repo/scripts
       - ./data:/opt/airflow/repo/data
       - ./models:/opt/airflow/repo/models
+      - ./airflow_logs:/opt/airflow/logs
     command: standalone
     depends_on:
       postgres:
