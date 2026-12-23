@@ -350,8 +350,45 @@ def test_compute_binary_auc_roc_exact_parity() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Integration tests guarded for Docker / vast.ai environments with ML stack
+# Schema-respecting synthetic row generator & Docker/vast.ai integration tests
 # ---------------------------------------------------------------------------
+def _build_valid_rows(
+    spec: Any,
+    n: int,
+    target_fn: Any,
+) -> list[dict[str, Any]]:
+    """Build ``n`` synthetic rows strictly respecting every feature's dtype and bounds."""
+    rows: list[dict[str, Any]] = []
+    for i in range(n):
+        row: dict[str, Any] = {}
+        frac = (i % 10) / 9.0
+        for feat in spec.features:
+            if feat.dtype == "int":
+                lo = int(feat.min_value) if feat.min_value is not None else 0
+                hi = int(feat.max_value) if feat.max_value is not None else lo + 9
+                span = hi - lo + 1
+                row[feat.name] = lo + (i % max(span, 1))
+            elif feat.dtype == "float":
+                lo = float(feat.min_value) if feat.min_value is not None else 0.0
+                hi = float(feat.max_value) if feat.max_value is not None else lo + 10.0
+                row[feat.name] = round(lo + frac * (hi - lo), 4)
+            elif feat.dtype == "str":
+                row[feat.name] = f"val_{i % 3}"
+            else:
+                row[feat.name] = 0
+        row[spec.target.name] = target_fn(i)
+        rows.append(row)
+    return rows
+
+
+def test_integration_row_generator_satisfies_feature_schemas() -> None:
+    registry = FeatureSchemaRegistry.from_yaml("configs/feature_schema.yaml")
+    for model_name in ("intent_classifier", "churn_predictor"):
+        spec = registry.get(model_name)
+        rows = _build_valid_rows(spec, 60, lambda i: 1 if i % 2 == 0 else 0)
+        assert spec.validate_records(rows, require_target=True) == []
+
+
 def test_intent_classifier_fits_on_duckdb_parquet_dataframe(tmp_path: Path) -> None:
     pd = pytest.importorskip("pandas")
     pytest.importorskip("lightgbm")
@@ -360,22 +397,7 @@ def test_intent_classifier_fits_on_duckdb_parquet_dataframe(tmp_path: Path) -> N
 
     registry = FeatureSchemaRegistry.from_yaml("configs/feature_schema.yaml")
     spec = registry.get("intent_classifier")
-    rows = []
-    for i in range(60):
-        row: dict[str, Any] = {}
-        for feat in spec.features:
-            if feat.name == "event_hour":
-                row[feat.name] = i % 24
-            elif feat.name == "day_of_week":
-                row[feat.name] = i % 7
-            elif feat.name in ("is_weekend", "is_electronics"):
-                row[feat.name] = i % 2
-            elif feat.dtype == "int":
-                row[feat.name] = (i % 5) + 1
-            else:
-                row[feat.name] = float((i % 10) + 1)
-        row[spec.target.name] = 1 if i % 2 == 0 else 0
-        rows.append(row)
+    rows = _build_valid_rows(spec, 60, lambda i: 1 if i % 2 == 0 else 0)
 
     train_path = tmp_path / "intent_train.parquet"
     eval_path = tmp_path / "intent_eval.parquet"
@@ -397,16 +419,7 @@ def test_churn_predictor_fits_on_duckdb_parquet_dataframe(tmp_path: Path) -> Non
 
     registry = FeatureSchemaRegistry.from_yaml("configs/feature_schema.yaml")
     spec = registry.get("churn_predictor")
-    rows = []
-    for i in range(60):
-        row: dict[str, Any] = {}
-        for feat in spec.features:
-            if feat.dtype == "int":
-                row[feat.name] = (i % 5) + 1
-            else:
-                row[feat.name] = float((i % 10) + 1)
-        row[spec.target.name] = 1 if i % 2 == 0 else 0
-        rows.append(row)
+    rows = _build_valid_rows(spec, 60, lambda i: 1 if i % 2 == 0 else 0)
 
     train_path = tmp_path / "churn_train.parquet"
     eval_path = tmp_path / "churn_eval.parquet"

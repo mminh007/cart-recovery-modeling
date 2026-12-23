@@ -109,7 +109,7 @@ class ChannelSelectorTrainer(BaseTabularTrainer):
                 train_X,
                 train_y,
                 eval_set=[(eval_X, eval_y)],
-                callbacks=callbacks,
+                callbacks=list(callbacks),
             )
             return model
 
