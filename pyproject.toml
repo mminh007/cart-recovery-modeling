@@ -13,6 +13,7 @@ authors = [
     { name = "Cart Abandonment AI Team" }
 ]
 dependencies = [
+    "duckdb>=1.0.0",
     "numpy>=1.26.0",
     "pandas>=2.1.0",
     "pyarrow>=14.0.0",
@@ -36,6 +37,8 @@ mlops = [
     "mlflow>=2.10.0",
     "dvc>=3.40.0",
     "kaggle>=1.6.0",
+    "wandb>=0.16.0",
+    "huggingface_hub>=0.23.0",
     "fsspec>=2024.2.0",
     "s3fs>=2024.2.0",
     "gcsfs>=2024.2.0",

@@ -144,10 +144,21 @@ def read_tabular_records(input_path: str | Path) -> list[dict[str, Any]]:
         with source.open("r", encoding="utf-8", newline="") as fh:
             return list(csv.DictReader(fh))
 
-    import pandas as pd  # type: ignore[import-untyped]
+    try:
+        import pandas as pd  # type: ignore[import-untyped]
 
-    df = pd.read_parquet(source)
-    return df.to_dict(orient="records")
+        df = pd.read_parquet(source)
+        return df.to_dict(orient="records")
+    except ImportError:
+        import duckdb  # type: ignore[import-not-found]
+
+        con = duckdb.connect()
+        try:
+            rel = con.execute("SELECT * FROM read_parquet(?)", [str(source)])
+            cols = [d[0] for d in rel.description]
+            return [dict(zip(cols, row)) for row in rel.fetchall()]
+        finally:
+            con.close()
 
 
 def count_tabular_records(input_path: str | Path) -> int:
@@ -176,6 +187,19 @@ def count_tabular_records(input_path: str | Path) -> int:
 
         return int(pq.read_metadata(source).num_rows)
     except ImportError:
-        import pandas as pd  # type: ignore[import-untyped]
+        try:
+            import pandas as pd  # type: ignore[import-untyped]
 
-        return int(len(pd.read_parquet(source)))
+            return int(len(pd.read_parquet(source)))
+        except ImportError:
+            import duckdb  # type: ignore[import-not-found]
+
+            con = duckdb.connect()
+            try:
+                return int(
+                    con.execute(
+                        "SELECT COUNT(*) FROM read_parquet(?)", [str(source)]
+                    ).fetchone()[0]
+                )
+            finally:
+                con.close()

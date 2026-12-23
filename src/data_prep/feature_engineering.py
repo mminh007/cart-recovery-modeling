@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,19 @@ DATASET_TO_SCHEMA_MODEL: dict[str, str] = {
 }
 
 
+def _resolve_rees46_engine(rees46_engine: str, use_chunked: bool) -> str:
+    requested = (rees46_engine or os.getenv("REES46_ENGINE", "auto")).strip().lower()
+    if use_chunked or requested == "chunked":
+        return "chunked"
+    if requested == "auto":
+        return "duckdb" if importlib.util.find_spec("duckdb") is not None else "memory"
+    if requested in ("duckdb", "memory"):
+        return requested
+    raise ValueError(
+        f"Invalid rees46_engine {rees46_engine!r}. Expected 'auto', 'duckdb', 'chunked', or 'memory'."
+    )
+
+
 def run_feature_pipeline(
     raw_dir: str | Path = "data/raw",
     ml_output_dir: str | Path = "data/processed/ml",
@@ -39,6 +54,7 @@ def run_feature_pipeline(
     n_partitions: int = 4,
     n_workers: int = 1,
     checkpoint_dir: str | Path | None = None,
+    rees46_engine: str = "auto",
 ) -> dict[str, Any]:
     """Process all raw datasets, enforce feature_schema.yaml contract, and export Parquet tables."""
     raw_root = Path(raw_dir)
@@ -49,8 +65,25 @@ def run_feature_pipeline(
 
     registry = FeatureSchemaRegistry.from_yaml(schema_path)
     exported_files: dict[str, dict[str, Any]] = {}
+    resolved_engine = _resolve_rees46_engine(rees46_engine, use_chunked)
 
-    if use_chunked:
+    if resolved_engine == "duckdb":
+        from src.data_prep.rees46_duckdb import process_rees46_duckdb
+
+        duckdb_paths = process_rees46_duckdb(
+            rees46_dir=raw_root / "rees46",
+            output_dir=ml_out,
+            max_rows_per_file=max_rees46_rows,
+            schema_path=schema_path,
+        )
+        for table_name, out_path_str in duckdb_paths.items():
+            exported_files[table_name] = {
+                "path": out_path_str,
+                "rows": count_tabular_records(out_path_str),
+                "schema_model": DATASET_TO_SCHEMA_MODEL[table_name],
+            }
+        remaining_tables = process_hillstrom_directory(raw_root / "hillstrom")
+    elif resolved_engine == "chunked":
         chunked_paths = process_rees46_chunked(
             rees46_dir=raw_root / "rees46",
             output_dir=ml_out,
@@ -103,6 +136,7 @@ def run_feature_pipeline(
         "completed_at": datetime.now(timezone.utc).isoformat(),
         "schema_version": registry.schema_version,
         "chunked_mode": use_chunked,
+        "rees46_engine": resolved_engine,
         "tables": exported_files,
         "vietnamese_catalog_items": catalog_count,
     }
@@ -123,6 +157,12 @@ def main() -> None:
     parser.add_argument("--n-partitions", type=int, default=4)
     parser.add_argument("--n-workers", type=int, default=1)
     parser.add_argument("--checkpoint-dir", type=Path, default=None)
+    parser.add_argument(
+        "--rees46-engine",
+        choices=["auto", "duckdb", "chunked", "memory"],
+        default="auto",
+        help="REES46 preprocessing engine (default: auto -> duckdb if installed else memory)",
+    )
     args = parser.parse_args()
 
     summary = run_feature_pipeline(
@@ -136,6 +176,7 @@ def main() -> None:
         n_partitions=args.n_partitions,
         n_workers=args.n_workers,
         checkpoint_dir=args.checkpoint_dir,
+        rees46_engine=args.rees46_engine,
     )
     print(f"Feature engineering completed ({len(summary['tables'])} tables):")
     for t_name, meta in summary["tables"].items():

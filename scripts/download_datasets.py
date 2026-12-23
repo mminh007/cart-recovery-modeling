@@ -47,6 +47,35 @@ def download_from_kaggle(dataset_key: str, raw_root: Path) -> None:
     subprocess.run(cmd, check=True)
 
 
+def download_versioned_kaggle_datasets(
+    data_root: str | Path,
+    raw_version: str = "v1",
+    include_criteo: bool = False,
+) -> Path:
+    """Download Kaggle datasets into `<data_root>/raw/<normalized_raw_version>/`.
+
+    Downloads REES46, Hillstrom, and Tiki by default; adds Criteo only when
+    `include_criteo=True`.
+    """
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from src.utils.data_versioning import _normalize_raw_name
+
+    normalized = _normalize_raw_name(raw_version)
+    target_root = Path(data_root) / "raw" / normalized
+    target_root.mkdir(parents=True, exist_ok=True)
+
+    dataset_keys = ["rees46", "hillstrom", "tiki"]
+    if include_criteo:
+        dataset_keys.append("criteo")
+
+    for key in dataset_keys:
+        download_from_kaggle(key, target_root)
+
+    return target_root
+
+
 def generate_synthetic_demo_data(raw_root: Path, seed: int = 42, n_users: int = 250) -> dict[str, Path]:
     """Generate realistic, schema-accurate raw CSVs matching all 4 Kaggle datasets."""
     rng = random.Random(seed)
@@ -365,6 +394,17 @@ def main() -> None:
         default=None,
         help="Output directory for kagglehub downloads (default: same as --raw-dir)",
     )
+    parser.add_argument(
+        "--raw-version",
+        type=str,
+        default=None,
+        help="Versioned raw snapshot name (e.g. 'v1' or 'Abadon_data_raw_v1') under <raw-dir>/..",
+    )
+    parser.add_argument(
+        "--include-criteo",
+        action="store_true",
+        help="Include optional Criteo Uplift dataset during versioned Kaggle download",
+    )
     args = parser.parse_args()
 
     if args.synthetic_demo:
@@ -372,6 +412,16 @@ def main() -> None:
         print("Generated synthetic demo datasets:")
         for key, file_path in generated.items():
             print(f"  - {key}: {file_path}")
+        return
+
+    if args.raw_version:
+        data_root = args.output_dir or (args.raw_dir.parent if args.raw_dir.name == "raw" else args.raw_dir)
+        dest = download_versioned_kaggle_datasets(
+            data_root=data_root,
+            raw_version=args.raw_version,
+            include_criteo=args.include_criteo,
+        )
+        print(f"Versioned Kaggle download ready at: {dest}")
         return
 
     if args.kaggle:

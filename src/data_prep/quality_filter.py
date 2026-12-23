@@ -71,9 +71,11 @@ def validate_csv_file(
     expected_columns: list[str],
     dataset_type: str,
     max_scan_rows: int = 50_000,
+    max_user_session_null_rate: float = 0.05,
 ) -> dict[str, Any]:
     """Validate CSV headers, null rates, and domain constraints on up to max_scan_rows."""
     issues: list[str] = []
+    warnings: list[str] = []
     null_counts: dict[str, int] = {col: 0 for col in expected_columns}
     rows_checked = 0
     negative_prices = 0
@@ -122,11 +124,24 @@ def validate_csv_file(
 
     # Non-nullable key columns check for REES46
     if dataset_type == "rees46":
-        for mandatory_col in ("event_time", "event_type", "product_id", "user_id", "user_session"):
+        for mandatory_col in ("event_time", "event_type", "product_id", "user_id"):
             if null_counts[mandatory_col] > 0:
                 issues.append(
                     f"Mandatory column '{mandatory_col}' has {null_counts[mandatory_col]} nulls"
                 )
+        sess_null_rate = null_counts["user_session"] / max(rows_checked, 1)
+        if sess_null_rate > max_user_session_null_rate:
+            issues.append(
+                f"Column 'user_session' null rate {sess_null_rate:.4f} exceeds "
+                f"tolerance {max_user_session_null_rate:.4f} "
+                f"({null_counts['user_session']}/{rows_checked} rows)"
+            )
+        elif sess_null_rate > 0:
+            warnings.append(
+                f"Column 'user_session' has {null_counts['user_session']} nulls "
+                f"({sess_null_rate:.4%}, within <= {max_user_session_null_rate:.0%} tolerance); "
+                "processor will coalesce to 'anon-<user_id>'"
+            )
 
     return {
         "file": str(csv_path),
@@ -135,11 +150,15 @@ def validate_csv_file(
         "null_rates": {
             col: round(null_counts[col] / max(rows_checked, 1), 4) for col in expected_columns
         },
+        "warnings": warnings,
         "issues": issues,
     }
 
 
-def validate_raw_directory(data_root: str | Path = "data/raw") -> dict[str, Any]:
+def validate_raw_directory(
+    data_root: str | Path = "data/raw",
+    required_datasets: tuple[str, ...] = ("rees46", "hillstrom"),
+) -> dict[str, Any]:
     """Validate all CSV datasets found under data_root."""
     root = Path(data_root)
     dataset_reports: dict[str, Any] = {}
@@ -149,6 +168,13 @@ def validate_raw_directory(data_root: str | Path = "data/raw") -> dict[str, Any]
         subdir = root / subdir_name
         csv_files = sorted(subdir.glob("*.csv")) if subdir.exists() else []
         if not csv_files:
+            if subdir_name not in required_datasets:
+                dataset_reports[subdir_name] = {
+                    "status": "optional_missing",
+                    "passed": True,
+                    "files": [],
+                }
+                continue
             dataset_reports[subdir_name] = {
                 "status": "missing_files",
                 "passed": False,
