@@ -602,3 +602,90 @@ def test_training_dag_pull_from_hf_and_publish_skips_without_models(
     # No models trained yet -> task_publish_models_to_hf must skip gracefully
     res_skip = task_publish_models_to_hf(params={"preprocess_version": "Abadon_data_preprocess_v1"})
     assert res_skip["status"] == "skipped"
+
+
+def test_training_dag_review_fix_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scripts.download_datasets as dl_mod
+    import src.utils.hf_hub as hf_hub_mod
+
+    repo_root = Path(__file__).resolve().parents[1]
+    data_root = tmp_path / "data"
+    model_root = tmp_path / "models"
+    monkeypatch.setenv("REPO_ROOT", str(repo_root))
+    monkeypatch.setenv("DATA_ROOT", str(data_root))
+    monkeypatch.setenv("MODEL_ROOT", str(model_root))
+    monkeypatch.setenv("USE_SYNTHETIC_DEMO", "false")
+    monkeypatch.chdir(repo_root)
+
+    # 1. Upstream verify_processed_features failed -> publish skips cleanly
+    class _FakeFailedVerifyDR:
+        conf: dict = {}
+
+        def get_task_instance(self, task_id: str):
+            if task_id == "verify_processed_features":
+                return type("_TI", (), {"state": "failed"})()
+            return None
+
+    res_upstream = task_publish_models_to_hf(dag_run=_FakeFailedVerifyDR())
+    assert res_upstream["status"] == "skipped"
+    assert res_upstream["reason"] == "upstream_verify_failed"
+
+    # 2. FileNotFoundError resolving context -> publish skips cleanly instead of crashing
+    res_missing_ctx = task_publish_models_to_hf(
+        params={"preprocess_version": "Abadon_data_preprocess_v9"}
+    )
+    assert res_missing_ctx["status"] == "skipped"
+    assert "Abadon_data_preprocess_v9" in res_missing_ctx["reason"]
+
+    # 3. Skipped HF publish must NOT overwrite existing manifest["hf_models_publish"]
+    pre_dir = data_root / "processed" / "Abadon_data_preprocess_v1"
+    (pre_dir / "ml").mkdir(parents=True)
+    (pre_dir / "ml" / "latest_eval_metrics.json").write_text(
+        json.dumps({"intent_classifier": {"auc_roc": 0.90}}), encoding="utf-8"
+    )
+    sentinel = {"status": "uploaded", "uploaded_models": ["intent_classifier"]}
+    manifest_path = pre_dir / "lineage_manifest.json"
+    manifest_path.write_text(
+        json.dumps({"hf_models_publish": sentinel}), encoding="utf-8"
+    )
+    (model_root / "Abadon_data_preprocess_v1" / "intent_classifier").mkdir(parents=True)
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HF_MODEL_REPO_ID", raising=False)
+    res_no_creds = task_publish_models_to_hf(
+        params={"preprocess_version": "Abadon_data_preprocess_v1"}
+    )
+    assert res_no_creds["status"] == "skipped"
+    assert json.loads(manifest_path.read_text(encoding="utf-8"))["hf_models_publish"] == sentinel
+
+    # 4. HF pull skipped -> task_verify_processed_features raises FileNotFoundError with status & reason
+    monkeypatch.setattr(
+        hf_hub_mod,
+        "pull_preprocessed_dataset_from_hf",
+        lambda **kwargs: {
+            "status": "skipped",
+            "reason": "missing_hf_credentials_or_dataset_repo_id",
+        },
+    )
+    with pytest.raises(FileNotFoundError) as exc_info:
+        task_verify_processed_features(
+            params={
+                "preprocess_version": "Abadon_data_preprocess_v2",
+                "pull_preprocessed_from_hf": True,
+            }
+        )
+    assert "skipped" in str(exc_info.value)
+    assert "missing_hf_credentials_or_dataset_repo_id" in str(exc_info.value)
+
+    # 5. Failing/empty Kaggle downloader must not be invoked twice
+    calls: list[str] = []
+
+    def _empty_download(dr, raw_version="v1", include_criteo=False):
+        calls.append(raw_version)
+        return Path(dr) / "raw" / f"Abadon_data_raw_{raw_version}"
+
+    monkeypatch.setattr(dl_mod, "download_versioned_kaggle_datasets", _empty_download)
+    with pytest.raises(FileNotFoundError):
+        task_ensure_raw_data(params={"auto_download_kaggle": True})
+    assert calls == ["v1"]

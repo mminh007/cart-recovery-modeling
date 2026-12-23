@@ -99,10 +99,16 @@ def task_verify_processed_features(**context: Any) -> dict[str, Any]:
         from src.utils.hf_hub import pull_preprocessed_dataset_from_hf
 
         normalized_version = _normalize_preprocess_name(req_str)
-        pull_preprocessed_dataset_from_hf(
+        pull_res = pull_preprocessed_dataset_from_hf(
             data_root=data_root / "processed",
             preprocess_version=normalized_version,
         )
+        if pull_res.get("status") != "downloaded":
+            raise FileNotFoundError(
+                f"Preprocess version '{normalized_version}' not found locally under "
+                f"{data_root / 'processed'}, and HuggingFace pull did not complete "
+                f"(status={pull_res.get('status')!r}, reason={pull_res.get('reason')!r})."
+            )
         preprocess_version, preprocess_dir = resolve_preprocess_version(
             data_root, normalized_version
         )
@@ -206,9 +212,31 @@ def task_publish_models_to_hf(**context: Any) -> dict[str, Any]:
     from src.utils.data_versioning import read_lineage_manifest, write_lineage_manifest
     from src.utils.hf_hub import publish_version_models_to_hf
 
+    dag_run = context.get("dag_run")
+    get_ti = getattr(dag_run, "get_task_instance", None)
+    if callable(get_ti):
+        verify_ti = get_ti("verify_processed_features")
+        ti_state = getattr(verify_ti, "state", None)
+        if verify_ti is not None and ti_state != "success":
+            return {
+                "status": "skipped",
+                "reason": f"upstream_verify_{ti_state}",
+                "uploaded_models": [],
+                "skipped_failed_gate_models": [],
+            }
+
     repo_root = _get_repo_root()
     model_root = Path(os.getenv("MODEL_ROOT", str(repo_root / "models")))
-    ctx = _resolve_training_context(context)
+    try:
+        ctx = _resolve_training_context(context)
+    except FileNotFoundError as exc:
+        return {
+            "status": "skipped",
+            "reason": str(exc),
+            "uploaded_models": [],
+            "skipped_failed_gate_models": [],
+        }
+
     preprocess_version = str(ctx["preprocess_version"])
     preprocess_dir = Path(ctx["preprocess_dir"])
     version_model_dir = model_root / preprocess_version
@@ -240,13 +268,14 @@ def task_publish_models_to_hf(**context: Any) -> dict[str, Any]:
         evaluated_models=evaluated_models,
         lineage_manifest=manifest,
     )
-    write_lineage_manifest(
-        preprocess_dir,
-        {
-            **manifest,
-            "hf_models_publish": publish_res,
-        },
-    )
+    if publish_res.get("status") != "skipped":
+        write_lineage_manifest(
+            preprocess_dir,
+            {
+                **manifest,
+                "hf_models_publish": publish_res,
+            },
+        )
     return publish_res
 
 

@@ -120,7 +120,7 @@ def task_ensure_raw_data(**context: Any) -> dict[str, Any]:
     try:
         raw_version, raw_dir = resolve_raw_version(data_root, req_str)
     except FileNotFoundError:
-        if not use_demo and auto_download:
+        if not use_demo and auto_download and not downloaded:
             from scripts.download_datasets import download_versioned_kaggle_datasets
 
             download_versioned_kaggle_datasets(data_root, raw_version=req_str)
